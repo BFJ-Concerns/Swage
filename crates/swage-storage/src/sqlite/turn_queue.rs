@@ -67,13 +67,56 @@ pub(super) fn record_discarded_requests(
     // inbox. Retain only the addresses for a notice, never the question.
     tx.execute(
         &format!(
-            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids)
+            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids, turn_options)
              SELECT q.id, session_id, delivery_targets,
                     (SELECT json_group_array(message_id) FROM turn_queue_channel_messages
-                     WHERE queued_id = q.id)
+                     WHERE queued_id = q.id),
+                    json_remove(turn_options, '$.person_text', '$.output_schema', '$.compaction_focus')
              FROM turn_queue q WHERE ({}) AND origin = 'user'
-               AND (delivery_targets <> '[]' OR EXISTS (
+               AND (delivery_targets <> '[]'
+                    OR json_array_length(turn_options, '$.answered_from') > 0 OR EXISTS (
                     SELECT 1 FROM turn_queue_channel_messages WHERE queued_id = q.id))",
+            removal.rows(),
+        ),
+        [id.to_string()],
+    )?;
+    // A turn still at work goes with its conversation, and the chats whose
+    // answers it had taken up wait to hear of it.
+    tx.execute(
+        &format!(
+            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids, turn_options)
+             SELECT id, session_id, '[]', '[]', json_object(
+                 'question_links', json_extract(record, '$.route.links'),
+                 'answered_from', json_array(json_extract(record, '$.answered_from')),
+                 'resume_schedule_routing', json_extract(record, '$.route.schedules'),
+                 'resume_schedules', (SELECT json_group_array(json_extract(s.value, '$.schedule_id'))
+                                      FROM json_each(record, '$.route.schedules') s))
+             FROM (SELECT q.id, q.record, h.id AS thread_id, h.session_id
+                   FROM agent_questions q JOIN turns t ON t.id = q.turn_id
+                   JOIN threads h ON h.id = t.thread_id
+                   WHERE t.reply_pending IS NOT NULL
+                     AND json_extract(q.record, '$.answered_from') IS NOT NULL
+                     AND (json_extract(q.record, '$.heard_in') = t.id
+                          OR json_array_length(q.record, '$.arrivals') > 0))
+             WHERE {}",
+            removal.rows(),
+        ),
+        [id.to_string()],
+    )?;
+    // So does one that an answer to a schedule's question had started. Its
+    // other chats are told from what the queue read as it began.
+    tx.execute(
+        &format!(
+            "INSERT INTO discarded_chat_inputs (id, session_id, targets, message_ids, turn_options)
+             SELECT id, session_id, '[]', '[]',
+                    json_remove(options, '$.person_text', '$.output_schema', '$.compaction_focus')
+             FROM (SELECT a.message_id AS id, h.id AS thread_id, h.session_id,
+                          json_extract(a.source, '$.queue.turn_options') AS options
+                   FROM turn_input_accounts a JOIN turns t ON t.id = a.batch_turn_id
+                   JOIN threads h ON h.id = t.thread_id
+                   WHERE t.reply_pending IS NOT NULL AND a.outcome <> 'requeued')
+             WHERE json_array_length(options, '$.answered_from') > 0
+               AND json_array_length(options, '$.resume_schedules') > 0 AND {}",
             removal.rows(),
         ),
         [id.to_string()],
@@ -292,6 +335,11 @@ fn enqueue_inputs(
             if claimed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+        }
+        // In the write that saves the message, so neither stands without the
+        // other, and a question asked once it is read waits as any does.
+        if let Some(options) = &input.turn_options {
+            super::agent_questions::let_go(tx, input.thread_id, options)?;
         }
         queued.push(QueuedTurnInput {
             requested_model: input.requested_model,
@@ -739,8 +787,8 @@ impl TurnQueueStore for SqliteStorage {
                 let message_id = Uuid::new_v4();
                 tx.execute(
                     "INSERT INTO messages
-                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only, client_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1, ?11)",
+                         (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, transcript_only, client_id, person_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, 1, ?11, ?12)",
                     params![
                         message_id.to_string(),
                         thread_id.to_string(),
@@ -753,6 +801,7 @@ impl TurnQueueStore for SqliteStorage {
                         encode_attachments(&item.attachments)?,
                         item.origin.as_str(),
                         item.client_id.map(|id| id.to_string()),
+                        item.person_text(),
                     ],
                 )?;
                 let source = crate::turn_input_account::QueuedInputSource::from(item);
@@ -767,6 +816,7 @@ impl TurnQueueStore for SqliteStorage {
                 )?;
                 messages.push(Message {
                     workflow_run_id: None,
+                    person_text: item.person_text().map(str::to_owned),
                     id: message_id,
                     client_id: item.client_id,
                     thread_id,

@@ -1,6 +1,7 @@
 use swage_protocol::client::question::LocationAccess;
 use swage_protocol::plugin::ConversationPosition;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
+use swage_tool::tool::Audience;
 
 use super::access::JudgeSlot;
 use super::sandbox_policy::{DelegatedTurn, PolicySource, TurnSandbox};
@@ -162,7 +163,7 @@ pub(super) async fn session_tool_surface(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
     agent_id: &str,
-    person_conversation: bool,
+    audience: Audience,
     session_metadata: Option<&serde_json::Value>,
     topic_id: Option<Uuid>,
     attribution: Option<CompletionAttribution>,
@@ -208,7 +209,7 @@ pub(super) async fn session_tool_surface(
         base_registry = base_registry.working_here();
     }
     let base_registry = Arc::new(base_registry);
-    let mut registry = base_registry.for_agent(agent_id, person_conversation);
+    let mut registry = base_registry.for_agent(agent_id, audience);
     // A gateway isolate cannot implement a tool forwarded to a paired device.
     if runs_here {
         state
@@ -1807,12 +1808,12 @@ pub(crate) async fn build_gateway_dispatcher(
             // A dispatcher built without the turn's own surface serves a
             // session no person is known to be talking in — a delegated
             // child, an agent's message, a plugin's reply — so the tools
-            // for a person's conversation stay out of it.
+            // that need one stay out of it.
             session_tool_surface(
                 state,
                 config,
                 &agent_config.agent_id,
-                false,
+                Audience::Other,
                 session_metadata,
                 topic_id,
                 session_id.map(|session_id| CompletionAttribution {
@@ -2090,10 +2091,9 @@ impl DelegatedTools {
             .hold_to(session.id, &placement)
             .await;
         forget_sites(&self.environment.state, session.id).await;
-        let mut registry = self.base_registry.for_agent(
-            &session.agent_id,
-            crate::turn::is_person_conversation(&session.origin),
-        );
+        let mut registry = self
+            .base_registry
+            .for_agent(&session.agent_id, super::context::audience(&session.origin));
         if self
             .environment
             .device
@@ -2576,7 +2576,7 @@ pub(crate) fn board_member_tools(
         None,
         true,
     )
-    .for_agent(agent_id, false);
+    .for_agent(agent_id, Audience::Other);
     offered_from(state, config, &registry, &Default::default(), None)
 }
 

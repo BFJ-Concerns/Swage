@@ -2325,6 +2325,7 @@ The shipped locations:
 | `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#checks-of-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
+| `turn.open_questions_request` | The request to settle the questions an agent leaves open as it finishes, chosen when a session first needs one | `authored` |
 | `turn.reasoning_replay_default` | How far earlier reasoning is sent back to a model with no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning) setting of its own | `provider_default` |
 | `turn.short_replies_default` | Whether a model with no [Short replies](interfaces-and-tooling.md#short-replies) setting of its own is asked for short replies | `model_default` |
 | `turn.recent_result_images` | How many of the newest [images in tool results](interfaces-and-tooling.md#images-in-tool-results) a model that reads images is sent as images, where `[tools] recent_result_images` is unset | `authored`, which sends three |

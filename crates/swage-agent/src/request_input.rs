@@ -78,12 +78,15 @@ pub trait RequestInputs: Send + Sync {
 }
 
 /// A still-pending offer may already be in the context the loop kept.
-pub(crate) fn append(messages: &mut Vec<ChatMessage>, arrivals: &[Arrival]) {
+/// Says whether any is new to it.
+pub(crate) fn append(messages: &mut Vec<ChatMessage>, arrivals: &[Arrival]) -> bool {
+    let known = messages.len();
     for arrival in arrivals {
         if !messages.iter().any(|m| m.id() == arrival.message.id()) {
             messages.push(arrival.message.clone());
         }
     }
+    messages.len() != known
 }
 
 /// A step can drop, rewrite or reorder messages. Preserve the actual order

@@ -732,6 +732,7 @@ pub(crate) struct InMemoryDb {
     stretches: HashMap<Uuid, Vec<WrittenStretch>>,
     // Carried by branch copies independently of their context snapshots.
     history_compacted: HashSet<Uuid>,
+    agent_questions: Vec<swage_storage::agent_questions::Record>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
     /// What a list of model calls shows of each call recorded.
@@ -2235,12 +2236,15 @@ impl ChannelLinkStore for MockStorage {
             link.account.clone(),
             link.conversation.clone(),
         );
-        let linked_at = self
-            .db
-            .lock()
-            .await
+        let mut db = self.db.lock().await;
+        let linked_at = db
             .channel_links
             .get(&key)
+            .filter(|existing| {
+                existing.topic_id == link.topic_id
+                    && existing.agent_id == link.agent_id
+                    && existing.session_id == link.session_id
+            })
             .map(|existing| existing.linked_at)
             .unwrap_or(now);
         let created = ChannelLink {
@@ -2254,12 +2258,31 @@ impl ChannelLinkStore for MockStorage {
             linked_at,
             updated_at: now,
         };
-        self.db
-            .lock()
-            .await
-            .channel_links
-            .insert(key, created.clone());
+        db.channel_links.insert(key, created.clone());
         Ok(created)
+    }
+
+    async fn bind_channel_session(
+        &self,
+        link: &ChannelLink,
+        session_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let key = (
+            link.integration.clone(),
+            link.account.clone(),
+            link.conversation.clone(),
+        );
+        let mut db = self.db.lock().await;
+        let Some(current) = db
+            .channel_links
+            .get_mut(&key)
+            .filter(|current| current.linked_at == link.linked_at && current.session_id.is_none())
+        else {
+            return Ok(false);
+        };
+        current.session_id = Some(session_id);
+        current.updated_at = chrono::Utc::now();
+        Ok(true)
     }
 
     async fn get_channel_link(
@@ -3374,6 +3397,7 @@ impl ThreadStore for MockStorage {
             }
             db.messages.push(swage_storage::Message {
                 workflow_run_id: message.workflow_run_id,
+                person_text: message.person_text,
                 id,
                 thread_id: branch.child_thread_id,
                 turn_id: message
@@ -4572,6 +4596,7 @@ impl MessageStore for MockStorage {
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
             workflow_run_id: None,
+            person_text: None,
             client_id: message.client_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
@@ -5732,6 +5757,8 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
                     sent_at: message.sent_at,
                     external_message_id: message.external_message_id,
                     reply_to_message_id: message.reply_to_message_id,
+                    reply_to_agent_question: message.reply_to_agent_question,
+                    reply_to_question_code: message.reply_to_question_code,
                 });
         }
         Ok(count)
@@ -6286,6 +6313,9 @@ fn enqueue_mock_turn_input(
         created_at: chrono::Utc::now(),
         limits_handed_on: input.limits_handed_on,
     };
+    if let Some(options) = &queued.turn_options {
+        db.let_go(queued.thread_id, options);
+    }
     db.turn_queue.push(queued.clone());
     queued
 }
@@ -6551,8 +6581,8 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             .await?;
         let mut messages = Vec::new();
         for item in &queued {
-            messages.push(
-                self.append_message_with_history(
+            let mut message = self
+                .append_message_with_history(
                     swage_storage::model::AppendMessage {
                         client_id: item.client_id,
                         turn_id: Some(turn.id),
@@ -6567,8 +6597,14 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
                     },
                     swage_storage::MessageHistory::TranscriptOnly,
                 )
-                .await?,
-            );
+                .await?;
+            message.person_text = item.person_text().map(str::to_owned);
+            for kept in &mut self.db.lock().await.messages {
+                if kept.id == message.id {
+                    kept.person_text.clone_from(&message.person_text);
+                }
+            }
+            messages.push(message);
         }
         // The inbox rows the inputs name are presented by this turn, as the
         // real drain presents them, and their chats are the turn's
@@ -7443,3 +7479,5 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
 #[cfg(test)]
 #[path = "mock_storage/branch_tests.rs"]
 mod branch_tests;
+
+mod agent_questions;

@@ -27,9 +27,11 @@ use swage_storage::{
 };
 
 use crate::state::AppState;
+use crate::telegram::ChatQuestion;
 use crate::thread_selection::resolve_thread_for_session;
+use swage_storage::agent_questions::QuestionLink;
 
-mod pending;
+pub(crate) mod pending;
 pub(crate) mod reply;
 pub(crate) use pending::{OutstandingReplies, answer_batch};
 use swage_storage::store::{ChatDelivery, ReplySource};
@@ -264,7 +266,7 @@ async fn handle_inbound(
                 thread.id,
                 crate::turn::TurnInput::text(&text),
                 None,
-                None,
+                Some(swage_storage::QueuedTurnOptions::message_instead()),
                 None,
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
@@ -395,19 +397,25 @@ async fn linked_session(
         Some(session) => session.id,
         None => create_channel_session(state, origin, link.topic_id, &link.agent_id).await?,
     };
-    state
+    if state
         .storage
-        .upsert_channel_link(swage_storage::NewChannelLink {
-            integration: integration.to_string(),
-            account: origin.account.clone(),
-            conversation: origin.conversation.clone(),
-            topic_id: link.topic_id,
-            agent_id: link.agent_id,
-            session_id: Some(session_id),
-            home_target: link.home_target,
-        })
-        .await?;
-    Ok(session_id)
+        .bind_channel_session(&link, session_id)
+        .await?
+    {
+        return Ok(session_id);
+    }
+    // Another message may already have opened the conversation. Never
+    // write back a link the person changed or removed while we opened it.
+    let current = state
+        .storage
+        .get_channel_link(integration, &origin.account, &origin.conversation)
+        .await?
+        .ok_or_else(|| GatewayError::ValidationError("This chat is no longer linked.".into()))?;
+    current.session_id.ok_or_else(|| {
+        GatewayError::RuntimeError(
+            "The chat changed while its conversation was opening. Please try again.".into(),
+        )
+    })
 }
 
 /// Both channel opening routes establish the root thread before applying a
@@ -458,15 +466,19 @@ async fn configured_home_target(
             &origin.conversation,
         )
         .await?
-        .and_then(|link| link.home_target)
+        .map_or(Ok(None), home_of)
+}
+
+fn home_of(
+    link: swage_storage::model::ChannelLink,
+) -> Result<Option<DeliveryTarget>, GatewayError> {
+    link.home_target
         .map(serde_json::from_value::<DeliveryTarget>)
         .transpose()
         .map_err(|error| {
             GatewayError::ValidationError(format!(
                 "invalid stored channel home_target for {}:{}:{}: {error}",
-                origin.integration.as_metadata_value(),
-                origin.account,
-                origin.conversation
+                link.integration, link.account, link.conversation
             ))
         })
 }
@@ -568,26 +580,32 @@ async fn answer_question(
     text: &str,
     kept: Option<&ChannelInboundMessage>,
 ) -> Result<Option<String>, GatewayError> {
-    let Some(answer) = crate::question::chats::answer_with_origin_meta(
-        state,
-        origin,
-        session_id,
-        text,
-        kept.map_or_else(chrono::Utc::now, |row| row.received_at),
-        kept.and_then(|row| row.sent_at),
-        kept.and_then(|row| row.external_message_id),
-        kept.and_then(|row| row.reply_to_message_id),
-    )
-    .await?
-    else {
-        return Ok(None);
+    let kept_id = kept.map(|row| row.id);
+    let mut taken = if let Some(result) =
+        crate::agent_questions::chats::answer(state, origin, text, kept).await?
+    {
+        result
+    } else {
+        let Some(answer) = crate::question::chats::answer_with_origin_meta(
+            state,
+            origin,
+            session_id,
+            text,
+            kept.map_or_else(chrono::Utc::now, |row| row.received_at),
+            kept.and_then(|row| row.sent_at),
+            kept.and_then(|row| row.external_message_id),
+            kept.and_then(|row| row.reply_to_message_id),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        answer.give_discarding(state, kept_id).await?
     };
-    let kept = kept.map(|row| row.id);
-    let mut taken = answer.give_discarding(state, kept).await?;
     // For notices or refusals that wrote no approval row, discard the inbox
     // message now (an approval commit already discarded it atomically in the
     // same transaction, making this a clean no-op).
-    if let Some(message_id) = kept
+    if let Some(message_id) = kept_id
         && let Err(error) = state
             .storage
             .discard_channel_messages(vec![message_id], "answered_question")
@@ -612,7 +630,9 @@ async fn answer_question(
     Ok(Some(taken))
 }
 
-fn channel_origin(pending: &PendingChannelOrigin) -> Result<ChannelOrigin, GatewayError> {
+pub(crate) fn channel_origin(
+    pending: &PendingChannelOrigin,
+) -> Result<ChannelOrigin, GatewayError> {
     let integration = pending
         .integration
         .parse::<ExternalChannelIntegration>()
@@ -673,7 +693,7 @@ async fn queue_channel_rows(
         .map(|row| swage_storage::NewQueuedTurnInput {
             own_turn: false,
             requested_model: None,
-            turn_options: None,
+            turn_options: Some(swage_storage::QueuedTurnOptions::message_instead()),
             skill_names: Vec::new(),
             delivery_targets: Vec::new(),
             attended: false,
@@ -770,19 +790,191 @@ async fn linked_session_of(
         .and_then(|link| link.session_id))
 }
 
+pub(crate) async fn still_linked(
+    state: &AppState,
+    link: &QuestionLink,
+) -> Result<bool, GatewayError> {
+    Ok(current_question_link(state, link).await?.is_some())
+}
+
+async fn current_question_link(
+    state: &AppState,
+    link: &QuestionLink,
+) -> Result<Option<swage_storage::model::ChannelLink>, GatewayError> {
+    let chat = &link.chat;
+    let Some(live) = state
+        .storage
+        .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(link.matches(&live).then_some(live))
+}
+
+/// Whether the two name one place. A schedule or a home address written by
+/// hand can name the bot in any way its writer liked, and a name Swage hasn't
+/// met reaches the chat through the bot it has.
+pub(crate) async fn same_address(
+    state: &AppState,
+    one: &DeliveryTarget,
+    other: &DeliveryTarget,
+) -> Result<bool, GatewayError> {
+    if one == other {
+        return Ok(true);
+    }
+    let (
+        DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::Telegram,
+            account: one_bot,
+            conversation: one_chat,
+        },
+        DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::Telegram,
+            account: other_bot,
+            conversation: other_chat,
+        },
+    ) = (one, other)
+    else {
+        return Ok(false);
+    };
+    if one_chat != other_chat {
+        return Ok(false);
+    }
+    let Some(telegram) = &state.telegram else {
+        return Ok(false);
+    };
+    let known = (
+        names_a_known_bot(state, one_bot).await?,
+        names_a_known_bot(state, other_bot).await?,
+    );
+    Ok(match known {
+        (true, true) => false,
+        (false, false) => true,
+        (true, false) => *one_bot == telegram.own_id().await?,
+        (false, true) => *other_bot == telegram.own_id().await?,
+    })
+}
+
+/// Whether any of `targets` names the same place as `target`.
+pub(crate) async fn includes_address(
+    state: &AppState,
+    targets: &[DeliveryTarget],
+    target: &DeliveryTarget,
+) -> Result<bool, GatewayError> {
+    if targets.contains(target) {
+        return Ok(true);
+    }
+    for named in targets {
+        if same_address(state, named, target).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A prepared copy addressed through the link's home must still have
+/// that home when the gateway sends it, including after a restart.
+async fn link_allows(
+    state: &AppState,
+    link: &QuestionLink,
+    target: &DeliveryTarget,
+) -> Result<bool, GatewayError> {
+    let Some(live) = current_question_link(state, link).await? else {
+        return Ok(false);
+    };
+    let mut addresses = vec![channel_origin(&link.chat)?.home_target()];
+    addresses.extend(home_of(live)?);
+    includes_address(state, &addresses, target).await
+}
+
 /// Where the reply to a queued input goes.
 #[derive(Debug, Default)]
 pub(crate) struct ReplyTargets {
     /// What is sent whatever came of the turn.
     pub(crate) replied: Vec<DeliveryTarget>,
+    /// Keep these checks with prepared deliveries through shutdown.
+    pub(crate) required_links: Vec<(DeliveryTarget, QuestionLink)>,
     /// Where the schedules behind the input send their output, which only a
     /// written reply is. Paired with the schedule id so mid-send or
     /// across-restart withdrawals are checked before sending.
     pub(crate) output: Vec<(Uuid, DeliveryTarget)>,
+    /// Those of `output` whose chat answered the question behind the input.
+    /// It hears how the work ended, a written reply or not.
+    pub(crate) answered_from: Vec<DeliveryTarget>,
     /// Explanations of authorised schedule outputs held back (withdrawn or
     /// predating routing snapshots) so the conversation sees them.
     pub(crate) withheld_output: Vec<String>,
     pub(crate) unresolved: bool,
+}
+
+impl ReplyTargets {
+    /// Take on where `other` sends what comes of the same turn.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.unresolved |= other.unresolved;
+        for (target, link) in other.required_links {
+            // One named for its own sake hangs on no link.
+            let named = self.replied.contains(&target)
+                && !self.required_links.iter().any(|(own, _)| *own == target);
+            if !named {
+                self.required_links.push((target, link));
+            }
+        }
+        for target in other.replied {
+            push_unique_target(&mut self.replied, target);
+        }
+        for target in other.answered_from {
+            push_unique_target(&mut self.answered_from, target);
+        }
+        for (schedule, target) in other.output {
+            if !self.output.iter().any(|(_, existing)| existing == &target) {
+                self.output.push((schedule, target));
+            }
+        }
+        for reason in other.withheld_output {
+            if !self.withheld_output.contains(&reason) {
+                self.withheld_output.push(reason);
+            }
+        }
+    }
+
+    fn add_reply(&mut self, target: DeliveryTarget, link: Option<&QuestionLink>) {
+        // A separately named copy survives withdrawal of a configured
+        // home. Otherwise keep every link that can still authorise it.
+        let seen = self.replied.contains(&target);
+        if !seen {
+            self.replied.push(target.clone());
+        }
+        let Some(link) = link else {
+            self.required_links
+                .retain(|(address, _)| *address != target);
+            return;
+        };
+        if !seen
+            || self
+                .required_links
+                .iter()
+                .any(|(address, _)| *address == target)
+        {
+            let route = (target, link.clone());
+            if !self.required_links.contains(&route) {
+                self.required_links.push(route);
+            }
+        }
+    }
+}
+
+/// Those of `required` that authorise a copy for `target`. One named for its
+/// own sake needs none.
+fn links_to(
+    required: &[(DeliveryTarget, QuestionLink)],
+    target: &DeliveryTarget,
+) -> Vec<QuestionLink> {
+    required
+        .iter()
+        .filter(|(address, _)| address == target)
+        .map(|(_, link)| link.clone())
+        .collect()
 }
 
 /// Whether `input` goes on with work begun earlier, so that where its reply
@@ -791,7 +983,11 @@ pub(crate) fn goes_on(input: &swage_storage::turn_input_account::QueuedInputSour
     matches!(
         input.origin,
         swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
-    )
+    ) || input
+        .queue
+        .as_ref()
+        .and_then(|queue| queue.turn_options.as_ref())
+        .is_some_and(|options| options.continues_work())
 }
 
 /// Where the reply to `input`, answered by a turn of `conversation`, goes now.
@@ -805,17 +1001,87 @@ pub(crate) async fn reply_targets(
     input: swage_storage::turn_input_account::QueuedInputSource,
 ) -> Result<ReplyTargets, GatewayError> {
     let goes_on = goes_on(&input);
-    let (schedules, schedule_routing) = input
+    let options = input
         .queue
         .and_then(|queue| queue.turn_options)
-        .map(|options| (options.resume_schedules, options.resume_schedule_routing))
         .unwrap_or_default();
-    let mut targets = resolve_chats(
+    targets_of(
         state,
         conversation,
         input.delivery_targets,
         &input.channel_message_ids,
         goes_on,
+        options,
+    )
+    .await
+}
+
+/// Where the chats hear what came of `turn` whose answers it took up as it
+/// worked, rather than as the message that started it.
+pub(crate) async fn answering_chats(
+    state: &AppState,
+    conversation: Uuid,
+    turn: &swage_storage::Turn,
+) -> Result<ReplyTargets, GatewayError> {
+    let mut targets = ReplyTargets::default();
+    for question in state
+        .storage
+        .agent_questions(swage_storage::agent_questions::Scope::Turn(turn.id))
+        .await?
+    {
+        let (Some(chat), true) = (question.answered_from, question.heard_in == Some(turn.id))
+        else {
+            continue;
+        };
+        let options = swage_storage::QueuedTurnOptions {
+            question_links: Some(question.route.links),
+            answered_from: vec![chat],
+            resume_schedules: question
+                .route
+                .schedules
+                .iter()
+                .map(|run| run.schedule_id)
+                .collect(),
+            resume_schedule_routing: question.route.schedules,
+            ..Default::default()
+        };
+        let heard = targets_of(state, conversation, Vec::new(), &[], false, options).await?;
+        targets.merge(heard);
+    }
+    Ok(targets)
+}
+
+/// Where what came of work goes, by the chats and schedules behind it.
+async fn targets_of(
+    state: &AppState,
+    conversation: Uuid,
+    mut stored: Vec<serde_json::Value>,
+    messages: &[Uuid],
+    goes_on: bool,
+    options: swage_storage::QueuedTurnOptions,
+) -> Result<ReplyTargets, GatewayError> {
+    let swage_storage::QueuedTurnOptions {
+        resume_schedules: schedules,
+        resume_schedule_routing: schedule_routing,
+        question_links,
+        answered_from,
+        ..
+    } = options;
+    if schedules.is_empty() {
+        let answered: Vec<_> = answered_from
+            .iter()
+            .cloned()
+            .map(ReplyDestination::linked)
+            .collect();
+        stored.extend(stored_destinations(&answered)?);
+    }
+    let mut targets = resolve_chats(
+        state,
+        conversation,
+        stored,
+        messages,
+        goes_on,
+        question_links.as_deref(),
     )
     .await?;
     for schedule in schedules {
@@ -855,7 +1121,7 @@ pub(crate) async fn reply_targets(
         }
         let mut any_withdrawn = false;
         for target in authorised {
-            if live.contains(&target) {
+            if includes_address(state, &live, &target).await? {
                 if !targets
                     .output
                     .iter()
@@ -874,6 +1140,36 @@ pub(crate) async fn reply_targets(
             }
         }
     }
+    // The schedule itself authorises reports to addresses with no chat
+    // link. Where a link carried the question it must still be the same one.
+    for link in question_links.unwrap_or_default() {
+        let chat = channel_origin(&link.chat)?.home_target();
+        let mut reports = Vec::new();
+        for (_, target) in &targets.output {
+            if same_address(state, target, &chat).await? {
+                reports.push(target.clone());
+            }
+        }
+        if reports.is_empty() {
+            continue;
+        }
+        if still_linked(state, &link).await? {
+            if answered_from.contains(&link.chat) {
+                targets.answered_from.extend(reports.iter().cloned());
+            }
+            for target in reports {
+                targets.required_links.push((target, link.clone()));
+            }
+        } else {
+            targets
+                .output
+                .retain(|(_, target)| !reports.contains(target));
+            let note = "A reporting chat’s link changed before this resumed run finished, so its copy was not sent automatically.".to_owned();
+            if !targets.withheld_output.contains(&note) {
+                targets.withheld_output.push(note);
+            }
+        }
+    }
     Ok(targets)
 }
 
@@ -883,6 +1179,7 @@ async fn resolve_chats(
     stored: Vec<serde_json::Value>,
     messages: &[Uuid],
     goes_on: bool,
+    question_links: Option<&[QuestionLink]>,
 ) -> Result<ReplyTargets, GatewayError> {
     let mut unresolved = false;
     let mut destinations = Vec::new();
@@ -895,7 +1192,7 @@ async fn resolve_chats(
     let rows = state.storage.channel_messages(messages).await?;
     unresolved |= rows.len() < messages.len();
     destinations.extend(origins(rows).into_iter().map(ReplyDestination::linked));
-    let mut targets = Vec::new();
+    let mut targets = ReplyTargets::default();
     for destination in destinations {
         let ReplyChat {
             chat,
@@ -903,7 +1200,7 @@ async fn resolve_chats(
             routing,
         } = match destination {
             ReplyDestination::Named(target) => {
-                push_unique_target(&mut targets, target);
+                targets.add_reply(target, None);
                 continue;
             }
             ReplyDestination::Chat(chat) => chat,
@@ -912,21 +1209,43 @@ async fn resolve_chats(
             unresolved = true;
             continue;
         };
-        let hears = !goes_on
-            || match linked_session_of(state, &chat).await? {
+        let link = question_links.and_then(|links| links.iter().find(|link| link.chat == chat));
+        let live = match link {
+            Some(original) => current_question_link(state, original).await?,
+            // A replacement link cannot inherit an earlier question.
+            None if linked && question_links.is_some() => None,
+            None => {
+                state
+                    .storage
+                    .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
+                    .await?
+            }
+        };
+        let hears = if goes_on {
+            match live.as_ref().and_then(|current| current.session_id) {
                 Some(session) => session == conversation,
-                None => !linked,
-            };
+                None => !linked && link.is_none(),
+            }
+        } else {
+            // The chat wrote the message itself, unless it answered a
+            // question: that goes by the link the question was put through.
+            question_links.is_none() || live.is_some() || !linked
+        };
+        let own = origin.home_target();
+        let mut configured = None;
         let resolved = if hears {
             let home_target = match routing.home_target.clone() {
                 Some(named) => Some(named),
-                None => match configured_home_target(state, &origin).await {
-                    Ok(home) => home,
-                    Err(_) => {
+                None => {
+                    let home = live.map_or(Ok(None), home_of).unwrap_or_else(|_| {
                         unresolved = true;
                         None
-                    }
-                },
+                    });
+                    configured = home
+                        .clone()
+                        .filter(|target| !routing.explicit_targets.contains(target));
+                    home
+                }
             };
             match resolve_delivery_targets(
                 Some(&origin),
@@ -944,7 +1263,6 @@ async fn resolve_chats(
         } else {
             // What the message named besides its own chat does not hang on
             // that chat's link.
-            let own = origin.home_target();
             routing
                 .home_target
                 .into_iter()
@@ -958,15 +1276,12 @@ async fn resolve_chats(
                 .collect()
         };
         for target in resolved {
-            push_unique_target(&mut targets, target);
+            let required = link.filter(|_| target == own || configured.as_ref() == Some(&target));
+            targets.add_reply(target, required);
         }
     }
-    Ok(ReplyTargets {
-        replied: targets,
-        output: Vec::new(),
-        withheld_output: Vec::new(),
-        unresolved,
-    })
+    targets.unresolved = unresolved;
+    Ok(targets)
 }
 
 /// The chats that sent `messages`, whichever turn answers them: a restart hands
@@ -1012,10 +1327,22 @@ async fn answer_message(
     let mut response = empty_response(session_id);
     if let Some(reply) = reply {
         let deliveries = if let Some(turn) = &ended {
-            let planned = pending::for_targets(Some((session_id, turn.id)), targets, &reply.text)
-                .into_iter()
-                .map(|row| (row, reply.shutdown_notice))
-                .collect();
+            let mut planned: Vec<_> =
+                pending::for_targets(Some((session_id, turn.id)), targets, &reply.text)
+                    .into_iter()
+                    .map(|row| (row, reply.shutdown_notice))
+                    .collect();
+            let answering = answering_chats(state, session_id, turn).await?;
+            for row in pending::rows_for(state, session_id, turn, &reply, answering).await {
+                if !row
+                    .0
+                    .target
+                    .as_ref()
+                    .is_some_and(|own| targets.contains(own))
+                {
+                    planned.push(row);
+                }
+            }
             pending::prepare_and_send(state, ReplySource::Turn(turn.id), planned).await?
         } else {
             send_to_targets(
@@ -1102,6 +1429,20 @@ pub fn resolve_delivery_targets(
     origin: Option<&ChannelOrigin>,
     routing: DeliveryRoutingRequest,
 ) -> Result<Vec<DeliveryTarget>, GatewayError> {
+    let targets = targets_named_by(origin, routing)?;
+    if targets.is_empty() {
+        return Err(GatewayError::ValidationError(
+            "delivery routing resolved no targets".into(),
+        ));
+    }
+    Ok(targets)
+}
+
+/// The destinations `routing` names, which can be none.
+pub(crate) fn targets_named_by(
+    origin: Option<&ChannelOrigin>,
+    routing: DeliveryRoutingRequest,
+) -> Result<Vec<DeliveryTarget>, GatewayError> {
     let mut targets = Vec::new();
 
     if routing.deliver_to_origin {
@@ -1123,12 +1464,6 @@ pub fn resolve_delivery_targets(
 
     if routing.store_local_output {
         push_unique_target(&mut targets, DeliveryTarget::LocalStorage);
-    }
-
-    if targets.is_empty() {
-        return Err(GatewayError::ValidationError(
-            "delivery routing resolved no targets".into(),
-        ));
     }
 
     Ok(targets)
@@ -1180,7 +1515,7 @@ pub(crate) async fn deliver_question_to_chat(
     attribution: DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
-    question: (Uuid, &str),
+    question: Option<ChatQuestion<'_>>,
 ) -> QuestionChatDelivery {
     let deliveries = send_to_targets(
         state,
@@ -1188,7 +1523,7 @@ pub(crate) async fn deliver_question_to_chat(
         attribution,
         std::slice::from_ref(target),
         content,
-        Some(question),
+        question,
     )
     .await;
     if !deliveries.uncertain.is_empty() {
@@ -1224,7 +1559,7 @@ async fn send_to_targets(
     attribution: DeliveryAttribution,
     targets: &[DeliveryTarget],
     content: &str,
-    question: Option<(Uuid, &str)>,
+    question: Option<ChatQuestion<'_>>,
 ) -> Deliveries {
     send_attempts(
         state,
@@ -1249,7 +1584,7 @@ struct Attempt<'a> {
     attribution: DeliveryAttribution,
     target: &'a DeliveryTarget,
     content: &'a str,
-    question: Option<(Uuid, &'a str)>,
+    question: Option<ChatQuestion<'a>>,
     pending: Option<&'a ChatDelivery>,
     allow_during_shutdown: bool,
 }
@@ -1257,15 +1592,70 @@ struct Attempt<'a> {
 const WITHDRAWN_SCHEDULE_DESTINATION_REASON: &str =
     "This destination was removed from the schedule before this run finished.";
 
+/// How long to go on asking whether a destination may still be sent to.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Ask whether a destination may still be sent to until the store or the bot
+/// says. Not being able to look it up takes nothing from the destination, so
+/// an error here leaves what it was to be sent for later.
+async fn looked_up<F: Future<Output = Result<bool, GatewayError>>>(
+    state: &AppState,
+    ask: impl Fn() -> F,
+) -> Result<bool, GatewayError> {
+    let until = tokio::time::Instant::now() + LOOKUP_LIMIT;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match ask().await {
+            Ok(known) => return Ok(known),
+            Err(error)
+                if tokio::time::Instant::now() + delay > until
+                    || state
+                        .turn_shutdown_started
+                        .load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                tracing::warn!(%error, "could not check a destination, so nothing was sent to it yet");
+                return Err(error);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "checking a destination again");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
 async fn schedule_target_still_configured(
     state: &AppState,
     schedule_id: Uuid,
     target: &DeliveryTarget,
-) -> bool {
-    match crate::schedule::output_targets(state, schedule_id).await {
-        Ok(live) => live.contains(target),
-        Err(_) => false,
+) -> Result<bool, GatewayError> {
+    looked_up(state, async || {
+        let live = crate::schedule::output_targets(state, schedule_id).await?;
+        includes_address(state, &live, target).await
+    })
+    .await
+}
+
+async fn still_entitled(
+    state: &AppState,
+    item: &ChatDelivery,
+    target: &DeliveryTarget,
+) -> Result<bool, GatewayError> {
+    if let Some(id) = item.schedule_id
+        && !schedule_target_still_configured(state, id, target).await?
+    {
+        return Ok(false);
     }
+    looked_up(state, async || {
+        for link in &item.required_links {
+            if link_allows(state, link, target).await? {
+                return Ok(true);
+            }
+        }
+        Ok(item.required_links.is_empty())
+    })
+    .await
 }
 
 async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveries {
@@ -1288,7 +1678,8 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 .turn_shutdown_started
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            break;
+            // Word that Swage is closing can stand behind this one.
+            continue;
         }
         if let Some(item) = pending
             && !item.sending
@@ -1306,11 +1697,15 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
         let resumed_schedule_id = pending
             .filter(|item| !item.sending)
             .and_then(|item| item.schedule_id);
-        let withdrawn = if let Some(schedule_id) = resumed_schedule_id {
-            !schedule_target_still_configured(state, schedule_id, target).await
+        let checked = pending.filter(|item| {
+            !item.sending && (item.schedule_id.is_some() || !item.required_links.is_empty())
+        });
+        let entitled = if let Some(item) = checked {
+            still_entitled(state, item, target).await
         } else {
-            false
+            Ok(true)
         };
+        let withdrawn = matches!(entitled, Ok(false));
         if stop_on_shutdown
             && !withdrawn
             && pending.is_some_and(|item| !item.sending)
@@ -1323,8 +1718,14 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             {
                 recording_failure.get_or_insert(GatewayError::from(error));
             }
-            break;
+            continue;
         }
+        let continue_sending = || {
+            !stop_on_shutdown
+                || !state
+                    .turn_shutdown_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+        };
         let result = if pending.is_some_and(|item| item.sending)
             && *target != DeliveryTarget::LocalStorage
         {
@@ -1335,22 +1736,25 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 unanswered: true,
                 confirmed_parts: 0,
             })
+        } else if entitled.is_err() {
+            Ok(DeliveryOutcome::Stopped)
         } else if withdrawn {
             Ok(DeliveryOutcome::Withdrawn)
-        } else if let Some(schedule_id) = resumed_schedule_id
+        } else if let Some(item) = checked
             && let DeliveryTarget::Channel {
                 integration: ExternalChannelIntegration::Telegram,
                 account,
                 conversation,
             } = target
         {
-            send_resumed_schedule_telegram(
+            send_resumed_telegram(
                 state,
-                schedule_id,
+                item,
                 target,
                 account,
                 conversation,
                 content,
+                continue_sending,
             )
             .await
         } else {
@@ -1362,12 +1766,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 content,
                 question,
                 resumed_schedule_id,
-                || {
-                    !stop_on_shutdown
-                        || !state
-                            .turn_shutdown_started
-                            .load(std::sync::atomic::Ordering::Acquire)
-                },
+                continue_sending,
             )
             .await
         };
@@ -1377,7 +1776,7 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             {
                 recording_failure.get_or_insert(GatewayError::from(error));
             }
-            break;
+            continue;
         }
         let (status, delivery_error) = match result {
             Ok(DeliveryOutcome::Sent {
@@ -1393,8 +1792,12 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
                 ("not_sent", Some(why.to_owned()))
             }
             Ok(DeliveryOutcome::Withdrawn) => {
-                let error =
-                    GatewayError::DeliveryFailed(WITHDRAWN_SCHEDULE_DESTINATION_REASON.into());
+                let reason = if pending.is_some_and(|item| !item.required_links.is_empty()) {
+                    "This chat is no longer linked or no longer receives this report."
+                } else {
+                    WITHDRAWN_SCHEDULE_DESTINATION_REASON
+                };
+                let error = GatewayError::DeliveryFailed(reason.into());
                 deliveries.failed.push(target.clone());
                 let error_text = reason_words(&error);
                 deliveries.error.get_or_insert(error);
@@ -1445,7 +1848,13 @@ async fn send_attempts(state: &AppState, attempts: Vec<Attempt<'_>>) -> Deliveri
             );
             recording_failure.get_or_insert(record_error);
         }
+        // The next start sends the whole of a question that shutdown cut off.
+        let sent_again = matches!(question, Some(ChatQuestion::Agent { .. }))
+            && state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire);
         if let Some(failure) = unconfirmed
+            && !sent_again
             && attribution.schedule_run.is_none()
             && let (Some(session), Some(turn)) = (session_id, attribution.turn_id)
             && let Err(error) =
@@ -1579,7 +1988,8 @@ impl<E: Into<GatewayError>> From<E> for DeliveryFailure {
 }
 
 pub(crate) enum DeliveryOutcome {
-    /// Stopped while preparing the request. No part went out.
+    /// Stopped while preparing the request, or unable to find out whether the
+    /// destination may have it. No part went out.
     Stopped,
     /// The destination was removed from its schedule before sending began.
     Withdrawn,
@@ -1625,6 +2035,19 @@ pub(crate) async fn deliver_to_target(
     .await
 }
 
+/// Whether the schedule to be checked, where there is one, still names
+/// `target`.
+async fn still_on(
+    state: &AppState,
+    schedule: Option<Uuid>,
+    target: &DeliveryTarget,
+) -> Result<bool, GatewayError> {
+    match schedule {
+        Some(schedule) => schedule_target_still_configured(state, schedule, target).await,
+        None => Ok(true),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_to_target(
     state: &AppState,
@@ -1632,7 +2055,7 @@ async fn send_to_target(
     attribution: &DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
-    question: Option<(Uuid, &str)>,
+    question: Option<ChatQuestion<'_>>,
     verify_schedule: Option<Uuid>,
     continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
@@ -1669,10 +2092,10 @@ async fn send_to_target(
                 ))
                 .into());
             }
-            if let Some(schedule_id) = verify_schedule
-                && !schedule_target_still_configured(state, schedule_id, target).await
-            {
-                return Ok(DeliveryOutcome::Withdrawn);
+            match still_on(state, verify_schedule, target).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(DeliveryOutcome::Withdrawn),
+                Err(_) => return Ok(DeliveryOutcome::Stopped),
             }
             if !continue_sending() {
                 return Ok(DeliveryOutcome::Stopped);
@@ -1711,16 +2134,9 @@ async fn send_to_target(
             // A schedule or a home address written by hand can name the bot
             // any way its writer liked. Only a chat of a bot Swage has met is
             // known to be out of another's reach.
-            let sent = if let Some((id, label)) = question {
+            let sent = if let Some(question) = question {
                 telegram
-                    .send_question(
-                        state.storage.as_ref(),
-                        account,
-                        conversation,
-                        &text,
-                        id,
-                        label,
-                    )
+                    .send_question(state, account, conversation, &text, question)
                     .await
                     .map(Some)
             } else {
@@ -1735,10 +2151,10 @@ async fn send_to_target(
                         confirmed_parts: error.confirmed_parts,
                         error: error.into(),
                     })?;
-                if let Some(schedule_id) = verify_schedule
-                    && !schedule_target_still_configured(state, schedule_id, target).await
-                {
-                    return Ok(DeliveryOutcome::Withdrawn);
+                match still_on(state, verify_schedule, target).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(DeliveryOutcome::Withdrawn),
+                    Err(_) => return Ok(DeliveryOutcome::Stopped),
                 }
                 if !continue_sending() {
                     return Ok(DeliveryOutcome::Stopped);
@@ -1775,10 +2191,10 @@ async fn send_to_target(
             })?;
             let mut content = content.to_owned();
             state.storage.registered_secret_values().mask(&mut content);
-            if let Some(schedule_id) = verify_schedule
-                && !schedule_target_still_configured(state, schedule_id, target).await
-            {
-                return Ok(DeliveryOutcome::Withdrawn);
+            match still_on(state, verify_schedule, target).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(DeliveryOutcome::Withdrawn),
+                Err(_) => return Ok(DeliveryOutcome::Stopped),
             }
             if !continue_sending() {
                 return Ok(DeliveryOutcome::Stopped);
@@ -1841,16 +2257,16 @@ async fn send_to_target(
     }
 }
 
-/// Send a resumed scheduled report to a Telegram chat one part at a time,
-/// re-checking shutdown, newly registered secrets, and live schedule
-/// membership before every part.
-async fn send_resumed_schedule_telegram(
+/// Re-check the link, schedule, shutdown and newly registered secrets
+/// before each part of a resumed reply.
+async fn send_resumed_telegram(
     state: &AppState,
-    schedule_id: Uuid,
+    item: &ChatDelivery,
     target: &DeliveryTarget,
     account: &str,
     conversation: &str,
     content: &str,
+    continue_sending: impl Fn() -> bool,
 ) -> Result<DeliveryOutcome, DeliveryFailure> {
     let telegram = state.telegram.as_ref().ok_or_else(|| {
         GatewayError::ValidationError(
@@ -1865,10 +2281,7 @@ async fn send_resumed_schedule_telegram(
     let mut checked_secrets = None;
 
     while sent_bytes < text.len() || (text.is_empty() && confirmed_parts == 0) {
-        if state
-            .turn_shutdown_started
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !continue_sending() {
             if confirmed_parts == 0 {
                 return Ok(DeliveryOutcome::Stopped);
             }
@@ -1879,21 +2292,6 @@ async fn send_resumed_schedule_telegram(
                 unanswered: false,
                 confirmed_parts,
             });
-        }
-        if confirmed_parts > 0 {
-            let still_configured = match crate::schedule::output_targets(state, schedule_id).await {
-                Ok(live) => live.contains(target),
-                Err(_) => false,
-            };
-            if !still_configured {
-                return Err(DeliveryFailure {
-                    error: GatewayError::DeliveryFailed(format!(
-                        "Telegram confirmed the reply up to part {confirmed_parts}. This destination was removed from the schedule before the rest was sent."
-                    )),
-                    unanswered: false,
-                    confirmed_parts,
-                });
-            }
         }
         let secrets = state.storage.registered_secret_values().current();
         if checked_secrets
@@ -1951,22 +2349,32 @@ async fn send_resumed_schedule_telegram(
                 });
             }
         };
-        if !schedule_target_still_configured(state, schedule_id, target).await {
+        let entitled = still_entitled(state, item, target).await;
+        if let Err(error) = &entitled {
             if confirmed_parts == 0 {
-                return Ok(DeliveryOutcome::Withdrawn);
+                return Ok(DeliveryOutcome::Stopped);
             }
             return Err(DeliveryFailure {
                 error: GatewayError::DeliveryFailed(format!(
-                    "Telegram confirmed the reply up to part {confirmed_parts}. This destination was removed from the schedule before the rest was sent."
+                    "Telegram confirmed the reply up to part {confirmed_parts}. Swage could not check that the chat may have the rest: {error}"
                 )),
                 unanswered: false,
                 confirmed_parts,
             });
         }
-        if state
-            .turn_shutdown_started
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if matches!(entitled, Ok(false)) {
+            if confirmed_parts == 0 {
+                return Ok(DeliveryOutcome::Withdrawn);
+            }
+            return Err(DeliveryFailure {
+                error: GatewayError::DeliveryFailed(format!(
+                    "Telegram confirmed the reply up to part {confirmed_parts}. This chat was unlinked or removed from the schedule before the rest was sent."
+                )),
+                unanswered: false,
+                confirmed_parts,
+            });
+        }
+        if !continue_sending() {
             if confirmed_parts == 0 {
                 return Ok(DeliveryOutcome::Stopped);
             }
@@ -1979,11 +2387,7 @@ async fn send_resumed_schedule_telegram(
             });
         }
         let sent = telegram
-            .send_prepared(&token, conversation, part, || {
-                !state
-                    .turn_shutdown_started
-                    .load(std::sync::atomic::Ordering::Acquire)
-            })
+            .send_prepared(&token, conversation, part, &continue_sending)
             .await;
         match sent {
             Ok(None) => {

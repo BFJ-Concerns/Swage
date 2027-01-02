@@ -7,7 +7,7 @@ import type { QuestionTimerConfig } from "./QuestionTimerConfig";
  *
  * A question has no timer unless one is set: it waits until the person
  * answers it or the turn is stopped. `timeout` sets a timer for every
- * kind of question, and a table named for a kind (`[hitl.location]`,
+ * kind of approval, and a table named for a kind (`[hitl.location]`,
  * say) sets one for that kind alone, field by field. A tool's own entry
  * in `require_approval` may set one for that tool's calls. The tables
  * for each kind are unlabelled: they have no Settings control, and a
@@ -15,13 +15,17 @@ import type { QuestionTimerConfig } from "./QuestionTimerConfig";
  */
 export type HitlConfig = {
 /**
- * How long a question waits for an answer before its timeout policy applies, for questions without a per-tool timeout. Leave it empty and a question waits until it is answered.
+ * How long a request for permission waits before the timeout policy applies. Leave blank to wait indefinitely unless the request has its own timer.
  */
 timeout?: number | null,
 /**
  * What a timer that runs out does to the turn: reject the request and continue, or interrupt the turn.
  */
 timeout_policy: ApprovalTimeoutPolicy,
+/**
+ * How long an agent waits for your answer before carrying on without it. Leave blank to wait indefinitely. Approval timers do not apply. Starting an answer pauses this timer.
+ */
+question_minutes?: number | null,
 /**
  * The timer for a question about a tool's call.
  */

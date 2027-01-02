@@ -233,6 +233,12 @@ impl HostedTurn {
         &self.agent.config
     }
 
+    /// A program owns its internal tool rounds and their closing account.
+    /// Start this once, outside the loop that sends it prompts.
+    pub fn continuations(&self) -> crate::continuation::Continuations<'_> {
+        crate::continuation::Continuations::new(&self.agent)
+    }
+
     /// The same sources the agent loop consults before each model request.
     pub fn request_inputs(&self) -> impl Iterator<Item = &dyn crate::request_input::RequestInputs> {
         self.agent.request_inputs.iter().map(AsRef::as_ref)
@@ -288,6 +294,11 @@ impl HostedTurn {
         self.open_ids
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The tool that `call` names, by itself or through a call route.
+    pub fn tool_of(&self, call: &ToolCall) -> String {
+        self.agent.tool_of(call)
     }
 
     /// Run a call the program's model made of one of the session's tools.
@@ -1191,6 +1202,7 @@ mod tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1831,6 +1843,7 @@ mod tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,

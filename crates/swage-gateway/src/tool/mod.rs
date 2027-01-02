@@ -6,6 +6,7 @@
 
 pub mod administrator;
 pub mod agent_definition;
+pub mod ask_person;
 pub mod browser;
 mod call_limits;
 pub(crate) mod cut_edges;

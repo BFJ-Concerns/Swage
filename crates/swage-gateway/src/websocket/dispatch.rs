@@ -205,28 +205,40 @@ async fn submit_person_turn(
             Err(error) => return send_failed(error.into()),
         }
     }
-    // A message that waits takes its choice of model now, as the
-    // conversation's, and waits holding the key it was sent for, so a later
-    // message's choice does not move it.
+    // A message that waits holds the key it was sent for, so a later
+    // message's choice does not move it. The conversation takes that choice
+    // once it has the message.
     if let Some(choice) = input.model_choice.take() {
-        match crate::conversation_model::take_from_message(state, session_id, &choice).await {
+        match crate::conversation_model::offered(state, session_id, &choice).await {
             Ok(key) => input.model_choice = Some(key),
             Err(error) => return send_failed(error),
         }
     }
+    // A message sent in place of an answer goes to the agent that waits for
+    // one, in the turn that waits.
+    let steered_to = match (timing, found_holding) {
+        (SendTiming::Steer(target), _) => Some(target),
+        (SendTiming::Normal, Some(holding)) if input.retry_of.is_none() => {
+            match crate::agent_questions::holds(state, holding, thread.id).await {
+                Ok(holds) => holds.then_some(holding),
+                Err(error) => return send_failed(error),
+            }
+        }
+        _ => None,
+    };
     let options = match timing {
         SendTiming::Interrupt(target) => Some(swage_storage::QueuedTurnOptions {
             interrupt_turn_id: Some(target),
             ..Default::default()
         }),
-        SendTiming::Steer(target) => Some(swage_storage::QueuedTurnOptions {
+        _ => steered_to.map(|target| swage_storage::QueuedTurnOptions {
             steer_turn_id: Some(target),
-            ..Default::default()
+            ..swage_storage::QueuedTurnOptions::message_instead()
         }),
-        SendTiming::Normal | SendTiming::Queue => None,
     };
+    let chosen = input.model_choice.clone();
     let queued = if options.is_some() {
-        let model = input.model_choice.clone();
+        let model = chosen.clone();
         crate::turn_queue::queue_input_with_options(
             state,
             session_id,
@@ -243,6 +255,12 @@ async fn submit_person_turn(
     };
     if let Err(error) = queued {
         return send_failed(error);
+    }
+    if let Some(key) = chosen
+        && let Err(error) =
+            crate::conversation_model::take_from_message(state, session_id, &key).await
+    {
+        tracing::warn!(%session_id, %error, "the conversation did not take the model its message was sent for");
     }
     // A queued assignment can wait for a decision. A correction lets the
     // intended turn go on without a yes, never a successor on another thread.

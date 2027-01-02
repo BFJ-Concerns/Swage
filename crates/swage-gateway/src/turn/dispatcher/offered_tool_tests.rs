@@ -31,7 +31,7 @@ async fn an_approval_gated_tool_is_offered_on_either_runtime() {
     let dispatcher = state.active_tool_dispatcher();
     let registry = dispatcher
         .registry()
-        .for_agent(&agent_config.agent_id, true);
+        .for_agent(&agent_config.agent_id, Audience::Person);
     for mut config in [swage_config::ResolvedConfig::default(), codex_turn_config()] {
         config.runtime.tools.permissions.allow = vec!["*".into()];
         config.runtime.tools.permissions.require_approval =
@@ -199,7 +199,7 @@ swage.provide.tool("whole_demo", () => null);
         &state,
         &config,
         "gateway",
-        true,
+        Audience::Person,
         None,
         Some(topic.id),
         Some(CompletionAttribution {
@@ -357,6 +357,15 @@ async fn install(
 /// What an agent of an install set up as `config` is told of, with each of
 /// `skills` switched as it says.
 async fn told_of(config: swage_config::ResolvedConfig, skills: &[(&str, bool)]) -> Vec<String> {
+    told_of_in(Audience::Person, config, skills).await
+}
+
+/// [`told_of`], in a session that works for `audience`.
+async fn told_of_in(
+    audience: Audience,
+    config: swage_config::ResolvedConfig,
+    skills: &[(&str, bool)],
+) -> Vec<String> {
     use crate::turn::dispatcher::turn_offered_tools;
 
     let (state, topic, root) = install(&config, skills, MockProvider::new(Vec::new())).await;
@@ -375,7 +384,7 @@ async fn told_of(config: swage_config::ResolvedConfig, skills: &[(&str, bool)]) 
         &state,
         &config,
         "gateway",
-        true,
+        audience,
         None,
         Some(topic.id),
         None,
@@ -396,6 +405,32 @@ fn allowing(tools: &[&str]) -> swage_config::ResolvedConfig {
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.allow = tools.iter().map(|&tool| tool.into()).collect();
     config
+}
+
+/// Every agent in a conversation can ask the person something, whatever tools
+/// it was given, until somebody switches that off. A helper or a worker cannot:
+/// what it lacks, it puts to whoever gave it the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_the_person_takes_no_grant_and_can_be_switched_off() {
+    let asks = swage_context::orientation::QUESTION_TOOL.to_owned();
+    for (audience, offered) in [
+        (Audience::Person, true),
+        (Audience::Schedule, true),
+        (Audience::Other, false),
+    ] {
+        for grants in [&["file_read"][..], &["*"]] {
+            let told = told_of_in(audience, allowing(grants), &[]).await;
+            assert!(told.contains(&"file_read".to_owned()));
+            assert_eq!(
+                told.contains(&asks),
+                offered,
+                "{audience:?} given {grants:?}"
+            );
+        }
+    }
+    let mut off = allowing(&["*"]);
+    off.runtime.tools.permissions.deny = vec![asks.clone()];
+    assert!(!told_of(off, &[]).await.contains(&asks));
 }
 
 /// A tool that would refuse every call is not in what a model is sent.
@@ -867,7 +902,7 @@ async fn a_model_that_takes_no_tools_is_offered_none() {
     let dispatcher = state.active_tool_dispatcher();
     let registry = dispatcher
         .registry()
-        .for_agent(&agent_config.agent_id, true);
+        .for_agent(&agent_config.agent_id, Audience::Person);
 
     let offered = turn_offered_tools(&state, &config, &agent_config, &registry, None, &no_answers);
 

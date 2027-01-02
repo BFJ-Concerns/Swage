@@ -222,9 +222,10 @@ pub(super) fn settle(tx: &Transaction<'_>, receipt: &InputReceipt) -> rusqlite::
     }
     tx.execute(
         "INSERT INTO messages (id, thread_id, turn_id, role, origin, content, position, agent_id,
-                               created_at, attachments, client_id)
+                               created_at, attachments, client_id, person_text)
          SELECT q.id, q.thread_id, t.id, 'user', q.origin, q.content, ?3, t.agent_id,
-                q.created_at, q.attachments, q.client_id
+                q.created_at, q.attachments, q.client_id,
+                json_extract(q.turn_options, '$.person_text')
          FROM turn_queue q JOIN turns t ON t.thread_id = q.thread_id
          WHERE q.id = ?1 AND t.id = ?2",
         params![queued, turn, position],
@@ -240,6 +241,7 @@ pub(super) fn settle(tx: &Transaction<'_>, receipt: &InputReceipt) -> rusqlite::
             request
         ],
     )?;
+    crate::sqlite::agent_questions::heard(tx, offer.turn_id, &queued)?;
     tx.execute("DELETE FROM turn_queue WHERE id = ?1", [queued])?;
     Ok(())
 }

@@ -6,7 +6,11 @@ import type { TurnState } from "./TurnState";
 /**
  * One session as the recent-sessions list shows it.
  */
-export type RecentSession = { id: string,
+export type RecentSession = {
+/**
+ * An agent is waiting for information. This grants no permissions.
+ */
+awaiting_answer?: boolean, id: string,
 /**
  * Absent for a session in the general scope.
  */

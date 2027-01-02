@@ -78,6 +78,11 @@ pub const LOCATION_RECENT_RESULT_IMAGES: &str = "turn.recent_result_images";
 /// over a draw.
 pub const LOCATION_SHORT_REPLIES_DEFAULT: &str = "turn.short_replies_default";
 
+/// The request that shows an agent the questions it left open as it finishes.
+/// Drawn when a session first gets one, so a session whose agents leave
+/// nothing open holds no selection. The authored text is the first variant.
+pub const LOCATION_OPEN_QUESTIONS_REQUEST: &str = "turn.open_questions_request";
+
 /// The memory curator's prompt: the instructions every curation pass runs
 /// under. The authored default is the first variant.
 pub const LOCATION_MEMORY_CURATOR_PROMPT: &str = "prompts.memory_curator";

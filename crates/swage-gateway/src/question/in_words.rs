@@ -9,8 +9,10 @@
 //!
 //! "Yes" is also what a person says to the agent. Where the agent has asked
 //! something itself, in the branch the person writes in, and waits for them
-//! to answer it, a bare yes or no goes to the agent. The question is then
-//! answered with the words it was put with: "allow" or "don't allow".
+//! to answer it, a bare yes or no goes to the agent. Beside a question that
+//! an agent put to the person to be answered on its own, a bare yes or no, or
+//! "keep it", could be meant for either, so it changes nothing. Swage's
+//! question is then answered with "allow" or "don't allow".
 //!
 //! An answer goes to the question the person had in front of them. One whose
 //! time ran out as they answered is still that question, and so is one that
@@ -60,6 +62,10 @@ const BARE_YES: &[&str] = &[
     "yes go ahead",
     "do it",
     "yes do it",
+    "approve",
+    "approve it",
+    "approved",
+    "allowed",
 ];
 const ALLOW: &[&str] = &[
     "allow",
@@ -68,10 +74,6 @@ const ALLOW: &[&str] = &[
     "allow this",
     "yes allow it",
     "yes allow",
-    "approve",
-    "approve it",
-    "approved",
-    "allowed",
 ];
 const BARE_NO: &[&str] = &[
     "no",
@@ -83,6 +85,12 @@ const BARE_NO: &[&str] = &[
     "do not",
     "not now",
     "no dont",
+    "deny",
+    "deny it",
+    "refuse",
+    "refuse it",
+    "reject",
+    "reject it",
 ];
 const REFUSE: &[&str] = &[
     "dont allow",
@@ -91,12 +99,6 @@ const REFUSE: &[&str] = &[
     "do not allow",
     "do not allow it",
     "no dont allow it",
-    "deny",
-    "deny it",
-    "refuse",
-    "refuse it",
-    "reject",
-    "reject it",
 ];
 const KEEP: &[&str] = &[
     "keep it",
@@ -231,7 +233,7 @@ pub(crate) fn read(message: &str) -> Option<Said> {
         Some(Said {
             allows: true,
             scope,
-            bare: scope.is_none() && BARE_YES.contains(&yes),
+            bare: BARE_YES.contains(&yes),
             about,
         })
     };
@@ -288,8 +290,14 @@ impl Said {
         self.scope
     }
 
-    pub(super) fn is_bare(self) -> bool {
+    pub(crate) fn is_bare(self) -> bool {
         self.bare
+    }
+
+    /// Whether these words are as natural an answer to an agent's question as
+    /// to one of Swage's.
+    pub(crate) fn fits_an_agents_question(self) -> bool {
+        self.bare || self.about == About::Change
     }
 
     /// Whether these words match the kind of `question` even if `question` has
@@ -509,6 +517,46 @@ pub(crate) async fn answer(
         return Ok(None);
     };
     let open = open_in(state, session_id).await?;
+    // "Keep it" answers only the question before the person, and only one that
+    // asks about a change.
+    let before_them = match shown_approval_id {
+        Some(shown) => open.iter().find(|question| question.id == shown),
+        None => open
+            .iter()
+            .find(|question| question.subject != QuestionSubject::Unrestricted),
+    };
+    let keeps_change = before_them
+        .is_some_and(|question| matches!(question.subject, QuestionSubject::KeepChange { .. }));
+    let could_answer = if said.bare {
+        !open.is_empty()
+    } else {
+        said.fits_an_agents_question() && keeps_change
+    };
+    if could_answer {
+        let asked = state
+            .storage
+            .agent_questions(swage_storage::agent_questions::Scope::Session(session_id))
+            .await?;
+        let mut here = asked
+            .iter()
+            .filter(|q| thread_id.is_none_or(|thread| thread == q.view.thread_id));
+        let how = if keeps_change {
+            "About the change, use the buttons on Swage’s question, or say “allow” to keep it or “don’t allow” to put it back."
+        } else {
+            "For permission say “allow” or “don’t allow”."
+        };
+        if here.clone().any(|q| q.open()) {
+            return Err(GatewayError::ValidationError(format!(
+                "There is also a question from the agent, so nothing has changed. Answer that on the question itself. {how}"
+            )));
+        }
+        // It can close while they say it, in another window or a chat too.
+        if here.any(|q| q.closed_at.is_some_and(|at| at > Utc::now() - JUST_NOW)) {
+            return Err(GatewayError::ValidationError(format!(
+                "The agent’s question has just been answered or closed, so nothing has changed. {how}"
+            )));
+        }
+    }
     let front = if let Some(target_id) = shown_approval_id {
         if let Some(target) = open.into_iter().find(|question| question.id == target_id) {
             target

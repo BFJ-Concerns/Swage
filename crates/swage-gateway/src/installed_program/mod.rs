@@ -39,6 +39,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use swage_agent::context::TurnExecutionContext;
+use swage_agent::continuation::ReplyText;
 use swage_agent::event::SchemaValidationError;
 use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
@@ -326,6 +327,9 @@ struct ReplySoFar<'a> {
     refused: String,
     /// The current attempt's text as the program sent it.
     current: String,
+    /// Earlier rounds are already settled, even while this one is held.
+    round_start: usize,
+    policy: ReplyText,
     /// The program's message `current` ends in.
     message: String,
     /// Whether steps have yet to rewrite `current`, which until then is not
@@ -350,16 +354,34 @@ impl ReplySoFar<'_> {
 
     fn add(&mut self, text: &str) {
         self.current.push_str(text);
-        if !self.awaits_steps {
+        if !self.awaits_steps && self.policy == ReplyText::Stream {
             self.turn.show(text);
         }
     }
 
-    /// Take `text` for the current attempt's, as the steps after it left it.
-    fn settle(&mut self, text: String) {
-        self.current = text;
+    /// The turn's earlier ending no longer stands, so this round's text is the
+    /// reply's, whatever ends the turn from here on.
+    fn take_up(&mut self) {
+        if self.policy != ReplyText::Stream {
+            self.policy = ReplyText::Stream;
+            if !self.awaits_steps {
+                self.turn.show(&self.current[self.round_start..]);
+            }
+        }
+    }
+
+    /// Publish just this round, once both the steps and what it did are
+    /// known. Says whether the turn's earlier ending still stands.
+    fn settle(&mut self, after: ReplyText) -> bool {
+        let stands = after != ReplyText::Stream;
+        if stands {
+            self.current.truncate(self.round_start);
+        } else if self.awaits_steps || self.policy != ReplyText::Stream {
+            self.turn.show(&self.current[self.round_start..]);
+        }
         self.awaits_steps = false;
-        self.turn.show(&self.current);
+        self.policy = ReplyText::Stream;
+        stands
     }
 
     /// Give up on the current attempt, keeping its text.
@@ -375,9 +397,12 @@ impl ReplySoFar<'_> {
             return None;
         }
         let mut kept = self.refused.clone();
-        if !self.awaits_steps {
-            kept.push_str(&self.turn.safe_reply(&self.current));
-        }
+        let visible = if self.awaits_steps || self.policy != ReplyText::Stream {
+            &self.current[..self.round_start]
+        } else {
+            &self.current
+        };
+        kept.push_str(&self.turn.safe_reply(visible));
         Some(kept)
     }
 }
@@ -395,6 +420,8 @@ pub(crate) async fn run_turn(
         round: 0,
         refused: String::new(),
         current: String::new(),
+        round_start: 0,
+        policy: ReplyText::Stream,
         message: String::new(),
         awaits_steps: request.serves_after(),
         recorded: false,
@@ -609,14 +636,17 @@ async fn run_model<'a>(
         cached: CachedInput::default(),
     };
     let mut attempt = 0;
+    let mut continuations = turn.continuations();
     let structured_output = loop {
+        reply.round_start = reply.current.len();
         reply.awaits_steps = request.serves_after();
         reply.round += 1;
         let round = reply.round;
-        let kept = conversation.is_some() && attempt == 0;
+        // Only the opening prompt may start over in a fresh conversation.
+        let kept = conversation.is_some() && round == 1;
         let ended = work.round(round, &handed, &mut conversation, reply).await;
-        match ended {
-            Ok(()) => {}
+        let after = match ended {
+            Ok(after) => after,
             // The program may have lost or cleared the conversation it
             // kept. Nothing came of asking for it, so the turn starts over
             // with a new one.
@@ -635,7 +665,7 @@ async fn run_model<'a>(
                 return Err(error);
             }
             Err(Ended::Turn(error)) => return Err(error),
-        }
+        };
         request.required_step_error()?;
         if let Some(steps) = request
             .model_call_steps
@@ -645,7 +675,7 @@ async fn run_model<'a>(
             // The round's calls ran inside it, so the reply reaches the steps
             // closed; the program's own conversation keeps the model's words.
             let whole = ModelReply {
-                text: std::mem::take(&mut reply.current),
+                text: reply.current.split_off(reply.round_start),
                 tool_calls: Vec::new(),
                 finish_reason: FinishReason::Stop,
             };
@@ -656,8 +686,30 @@ async fn run_model<'a>(
                     // A reply that a required step did not get to is not the
                     // person's to see.
                     request.required_step_error()?;
-                    reply.settle(settled.text);
+                    reply.current.push_str(&settled.text);
                 }
+            }
+        }
+
+        if !reply.settle(after) && attempt == 0 {
+            let decide = continuations.after_reply(
+                turn.execution(),
+                round,
+                &reply.current[reply.round_start..],
+                &reply.current,
+            );
+            let next = tokio::select! {
+                biased;
+                () = turn.stopped() => return Err(AgentError::Cancelled),
+                next = decide => next?,
+            };
+            if let Some(next) = next {
+                handed.prompt = next.prompt;
+                // The program's conversation has the pictures already.
+                handed.images.clear();
+                reply.policy = next.text;
+                reply.message.clear();
+                continue;
             }
         }
 
@@ -940,18 +992,25 @@ impl Work<'_> {
 
     /// Have the program work on one prompt to its end, serving what it asks
     /// for. `conversation` is the program's own to go on with, and becomes
-    /// the one it says the work is part of.
+    /// the one it says the work is part of. Return what holds of the
+    /// reply's text after what the round did.
     async fn round(
         &mut self,
         round: usize,
         handed: &Handed,
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
-    ) -> Result<(), Ended> {
+    ) -> Result<ReplyText, Ended> {
         let request = self.request;
         let turn = &request.turn;
         let turn_id = request.turn_id();
         let config = turn.config();
+        if reply.policy == ReplyText::Stream {
+            turn.continuations()
+                .work_goes_on(turn.execution())
+                .await
+                .map_err(Ended::Turn)?;
+        }
         let tools = turn
             .dispatcher()
             .map(ToolDispatcher::tool_definitions)
@@ -1015,6 +1074,7 @@ impl Work<'_> {
             turn,
             request.reach.as_deref(),
             round,
+            reply.policy,
             &taken_up,
             &closing,
             &mut asked,
@@ -1063,11 +1123,13 @@ impl Work<'_> {
             }
             // What is still being served is seen to its end: heard out where the
             // round completed, and stopped where the turn is ending, which it is
-            // once a program has failed with anything of it taken up.
-            let took_up = taken_up.any.load(Ordering::Relaxed);
+            // once a program has failed with anything of it taken up, unless
+            // the turn had finished and nothing but words came after.
+            let took_up = taken_up.work.load(Ordering::Relaxed);
+            let ending_stands = reply.policy != ReplyText::Stream && now.only_spoke();
             if match &outcome {
                 Ok(()) => false,
-                Err(Ended::Program { .. }) => took_up || now.began,
+                Err(Ended::Program { .. }) => took_up || (now.began && !ending_stands),
                 Err(Ended::Turn(_)) => true,
             } {
                 turn.stop();
@@ -1076,7 +1138,7 @@ impl Work<'_> {
             outcome
         };
         let (rest, outcome) = tokio::join!(serving, program_loop);
-        let took_up = taken_up.any.load(Ordering::Relaxed);
+        let took_up = taken_up.work.load(Ordering::Relaxed);
         // What the program still tells of a round that is over, the last of
         // its reply and what its model took included, is the round's.
         if outcome.is_err() {
@@ -1094,7 +1156,26 @@ impl Work<'_> {
                 }
             }
         }
-        let calls = taken_up.calls.load(Ordering::Relaxed);
+        let called = std::mem::take(
+            &mut *taken_up
+                .called
+                .lock()
+                .expect("the list of calls is not poisoned"),
+        );
+        let after = if !now.only_spoke() {
+            ReplyText::Stream
+        } else if outcome.is_ok() {
+            reply.policy.after(called.iter().map(String::as_str))
+        } else if took_up {
+            // A call cut short took the work up all the same.
+            ReplyText::Stream
+        } else {
+            reply.policy
+        };
+        if after == ReplyText::Stream {
+            reply.take_up();
+        }
+        let calls = u32::try_from(called.len()).unwrap_or(u32::MAX);
         // The program tells of no call of the session's tools.
         if calls > 0 && !now.contributed {
             now.credit(request);
@@ -1161,12 +1242,16 @@ impl Work<'_> {
         }
         // A round that failed or was stopped took its tokens all the same.
         match self.record_usage().await {
-            Err(error) if outcome.is_ok() => Err(Ended::Turn(error)),
+            Err(error) if outcome.is_ok() => return Err(Ended::Turn(error)),
             Err(error) => {
                 tracing::warn!(%error, "failed to record the tokens a program took");
-                outcome
             }
-            Ok(()) => outcome,
+            Ok(()) => {}
+        }
+        match outcome {
+            // The turn had finished, and what failed had done nothing more.
+            Err(Ended::Program { .. }) if after != ReplyText::Stream => Ok(after),
+            outcome => outcome.map(|()| after),
         }
     }
 
@@ -1239,6 +1324,12 @@ async fn last_finished_call(
 }
 
 impl Round {
+    /// Whether the program neither did anything itself nor took up a new
+    /// message.
+    fn only_spoke(&self) -> bool {
+        self.own_calls.is_empty() && self.sent.is_empty() && self.inputs.is_empty()
+    }
+
     async fn hear(
         &mut self,
         state: &AppState,
@@ -1248,6 +1339,14 @@ impl Round {
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
     ) -> Result<(), AgentError> {
+        // A new message is work again, whatever ending stood.
+        if matches!(
+            heard,
+            Heard::InputSent(_) | Heard::InputTaken(_) | Heard::InputSubmitted(_)
+        ) {
+            let turn = &request.turn;
+            turn.continuations().work_goes_on(turn.execution()).await?;
+        }
         match heard {
             Heard::WorksOn(what) => attempt.works_on(what),
             Heard::Conversation(id) => *conversation = Some(id),

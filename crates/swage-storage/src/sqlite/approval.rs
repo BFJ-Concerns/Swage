@@ -690,20 +690,7 @@ fn record_answer_source(
     if marked != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    if let Some(message_id) = source.inbox_id {
-        let consumed = conn.execute(
-            "UPDATE channel_inbound_messages
-             SET state = 'discarded', discard_reason = 'answered_question'
-             WHERE id = ?1 AND integration = ?2 AND account = ?3 AND conversation = ?4
-               AND state = 'pending'
-               AND NOT EXISTS (SELECT 1 FROM turn_queue_channel_messages q WHERE q.message_id = channel_inbound_messages.id)",
-            params![message_id.to_string(), chat.integration, chat.account, chat.conversation],
-        )?;
-        if consumed != 1 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-    }
-    Ok(())
+    super::channel_queue::consume_answer(conn, &chat, source.inbox_id)
 }
 
 /// Settle the question `id`, where a turn still waits on it. A question

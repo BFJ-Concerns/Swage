@@ -80,6 +80,10 @@ fn write_channel_link(
                  (integration, account, conversation, topic_id, agent_id, session_id, home_target_json, linked_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
                  ON CONFLICT(integration, account, conversation) DO UPDATE SET
+                     linked_at = CASE WHEN topic_id != excluded.topic_id
+                                        OR agent_id != excluded.agent_id
+                                        OR session_id IS NOT excluded.session_id
+                                      THEN excluded.linked_at ELSE linked_at END,
                      topic_id = excluded.topic_id,
                      agent_id = excluded.agent_id,
                      session_id = excluded.session_id,
@@ -197,6 +201,31 @@ impl ChannelLinkStore for SqliteStorage {
             .await
     }
 
+    async fn bind_channel_session(
+        &self,
+        link: &ChannelLink,
+        session_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let link = link.clone();
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE channel_links SET session_id = ?1, updated_at = ?2
+                 WHERE integration = ?3 AND account = ?4 AND conversation = ?5
+                   AND linked_at = ?6 AND session_id IS NULL",
+                params![
+                    session_id.to_string(),
+                    Utc::now().to_rfc3339(),
+                    link.integration,
+                    link.account,
+                    link.conversation,
+                    link.linked_at.to_rfc3339(),
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
     async fn get_channel_link(
         &self,
         integration: &str,
@@ -294,21 +323,12 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let updated = storage
-            .upsert_channel_link(NewChannelLink {
-                integration: "dev_dm".into(),
-                account: "workspace-a".into(),
-                conversation: "alice".into(),
-                topic_id: topic.id,
-                agent_id: "gateway".into(),
-                session_id: Some(session_id),
-                home_target: Some(serde_json::json!({
-                    "kind": "local_storage"
-                })),
-            })
-            .await
-            .unwrap();
-        assert_eq!(updated.session_id, Some(session_id));
+        assert!(
+            storage
+                .bind_channel_session(&first, session_id)
+                .await
+                .unwrap()
+        );
 
         let fetched = storage
             .get_channel_link("dev_dm", "workspace-a", "alice")
@@ -317,5 +337,51 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.session_id, Some(session_id));
         assert_eq!(fetched.linked_at, first.linked_at);
+        assert_eq!(fetched.home_target, first.home_target);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_a_conversation_cannot_restore_a_link_that_was_replaced() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let topic = storage.general_scope().await.unwrap();
+        let link = NewChannelLink {
+            integration: "telegram".into(),
+            account: "12345".into(),
+            conversation: "777".into(),
+            topic_id: topic.id,
+            agent_id: "gateway".into(),
+            session_id: None,
+            home_target: None,
+        };
+        let original = storage.upsert_channel_link(link.clone()).await.unwrap();
+        let opened = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .delete_channel_link("telegram", "12345", "777")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .bind_channel_session(&original, opened.id)
+                .await
+                .unwrap()
+        );
+        let replacement = storage.upsert_channel_link(link).await.unwrap();
+        assert!(
+            !storage
+                .bind_channel_session(&original, opened.id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .bind_channel_session(&replacement, opened.id)
+                .await
+                .unwrap()
+        );
     }
 }

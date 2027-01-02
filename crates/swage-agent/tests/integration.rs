@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use swage_agent::context::TurnExecutionContext;
-use swage_agent::{AgentBuilder, AgentConfig, AgentError, AgentEvent, TurnRequest};
+use swage_agent::{
+    AgentBuilder, AgentConfig, AgentError, AgentEvent, ProviderRoundOutcome, TurnRequest,
+};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, FinishReason, ProviderError,
     ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCompletionRequest,
@@ -278,12 +280,18 @@ struct AppendAfterResponseHook {
 struct TruncatedMetadataTool;
 
 struct CountingTool {
+    name: &'static str,
     calls: AtomicUsize,
 }
 
 impl CountingTool {
     fn new() -> Self {
+        Self::named("counting")
+    }
+
+    fn named(name: &'static str) -> Self {
         Self {
+            name,
             calls: AtomicUsize::new(0),
         }
     }
@@ -296,7 +304,7 @@ impl CountingTool {
 #[async_trait]
 impl Tool for CountingTool {
     fn name(&self) -> &str {
-        "counting"
+        self.name
     }
 
     fn description(&self) -> &str {
@@ -502,6 +510,409 @@ async fn streaming_turn_continues_past_ten_tool_rounds() {
         .await
         .expect("turn list");
     assert_eq!(turns[0].state, TurnState::Completed);
+}
+
+/// What a finished turn was asked next leaves its ending alone, however many
+/// rounds the agent takes to settle it, unless the agent goes back to work or
+/// has a new message to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reserved_continuation_shows_text_only_when_it_leads_to_work() {
+    use swage_agent::continuation::{CompletedReply, Continuation, ContinueTurn, ReplyText};
+    use swage_agent::request_input::{Arrival, InputOffer, InputOrigin, RequestInputs};
+
+    struct FollowUp;
+
+    #[async_trait]
+    impl ContinueTurn for FollowUp {
+        async fn after_reply(
+            &self,
+            reply: CompletedReply<'_>,
+        ) -> Result<Option<Continuation>, AgentError> {
+            if reply.round > 1 {
+                return Ok(None);
+            }
+            assert_eq!(reply.text, "Finished.");
+            Ok(Some(Continuation {
+                prompt: "follow-up".into(),
+                text: ReplyText::OnlyWithWork { besides: "settle" },
+            }))
+        }
+    }
+
+    /// A message that is there for the second request.
+    struct Arrives(Uuid);
+
+    #[async_trait]
+    impl RequestInputs for Arrives {
+        async fn pending(
+            &self,
+            _: &swage_agent::context::TurnExecutionContext,
+            round: usize,
+            _: &[swage_core::ChatMessage],
+        ) -> Result<Vec<Arrival>, AgentError> {
+            let arrival = Arrival::new(
+                InputOrigin::Person { queued_id: self.0 },
+                chrono::Utc::now(),
+                vec![swage_core::ContentPart::Text {
+                    text: "One more thing.".into(),
+                }],
+            );
+            Ok((round == 2).then_some(arrival).into_iter().collect())
+        }
+
+        async fn offered(&self, _: Vec<InputOffer>) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    let says = |text: &str| StreamChunk::Delta {
+        content: text.into(),
+    };
+    let calls = |name: &str| StreamChunk::ToolUse {
+        call_id: format!("call-{name}"),
+        name: name.into(),
+        arguments: json!({}),
+    };
+    let finished = || vec![says("Finished.")];
+    let fails = || {
+        StreamChunk::ProviderFailure(ProviderError::RateLimited {
+            provider: "mock".into(),
+            retry_after: None,
+        })
+    };
+    let cases = [
+        (vec![finished(), vec![says(" More.")]], false, "Finished."),
+        (
+            vec![
+                finished(),
+                vec![says(" Settling."), calls("settle")],
+                vec![says(" Settled.")],
+            ],
+            false,
+            "Finished.",
+        ),
+        (
+            vec![
+                finished(),
+                vec![says(" Settling."), calls("settle")],
+                vec![says(" More."), calls("counting")],
+                vec![says(" Done.")],
+            ],
+            false,
+            "Finished. More. Done.",
+        ),
+        (vec![finished(), vec![fails()]], false, "Finished."),
+        // It fails once the agent has settled something.
+        (
+            vec![finished(), vec![calls("settle")], vec![fails()]],
+            false,
+            "Finished.",
+        ),
+        (
+            vec![finished(), vec![calls("settle"), fails()], vec![]],
+            false,
+            "Finished.",
+        ),
+        // Settling through a call that names the tool is settling.
+        (
+            vec![
+                finished(),
+                vec![says(" Settling."), calls("through")],
+                vec![],
+            ],
+            false,
+            "Finished.",
+        ),
+        (
+            vec![finished(), vec![says(" Of course.")]],
+            true,
+            "Finished. Of course.",
+        ),
+    ];
+    for (rounds, message_arrives, expected) in cases {
+        let asked_for = rounds.len();
+        let failing: Vec<_> = rounds
+            .iter()
+            .map(|round| matches!(round.last(), Some(StreamChunk::ProviderFailure(_))))
+            .collect();
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(rounds));
+        let mut agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider.clone())
+            .storage(storage.clone())
+            .tool_dispatcher(settling_tools([Arc::new(CountingTool::new()) as _]))
+            .continuation(Arc::new(FollowUp));
+        if message_arrives {
+            agent = agent.request_inputs(Arc::new(Arrives(Uuid::new_v4())));
+        }
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let reply = agent
+            .build()
+            .unwrap()
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "Begin", None),
+                tx,
+            )
+            .await
+            .unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let shown: String = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        // The record says how each request went, those the turn could do
+        // without included.
+        let failed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderRoundSettled { outcome, .. } => {
+                    Some(matches!(outcome, ProviderRoundOutcome::Failed { .. }))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, failing);
+        assert_eq!(shown, expected);
+        assert_eq!(reply.response, expected);
+        assert_eq!(
+            storage
+                .get_turn(reply.turn_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .assistant_response
+                .as_deref(),
+            Some(expected)
+        );
+        let requests = provider.requests();
+        // No closing account is asked for on top.
+        assert_eq!(requests.len(), asked_for);
+        let follow_up = requests[1]
+            .messages
+            .iter()
+            .position(|message| message.text_content() == "follow-up")
+            .unwrap();
+        assert!(requests[1].messages[follow_up].is_delivered());
+        let answer = &requests[1].messages[follow_up - 1];
+        assert_eq!(answer.role(), Role::Assistant);
+        assert_eq!(answer.text_content(), "Finished.");
+    }
+}
+
+/// The tools, with one that settles what a finished turn was asked next,
+/// which a call can also reach by naming it.
+fn settling_tools(tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> ToolDispatcher {
+    let mut registry = swage_tool::registry::ToolRegistry::new();
+    for tool in tools {
+        registry.register(tool).expect("a tool of its own name");
+    }
+    registry
+        .register(Arc::new(CountingTool::named("settle")))
+        .expect("one tool settles");
+    registry
+        .set_call_route(swage_tool::registry::CallRoute {
+            definition: swage_core::ToolDefinition {
+                name: "through".into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+            },
+            decode: |args| {
+                Ok(swage_protocol::client::conversation::ToolInvocation {
+                    tool: "settle".into(),
+                    arguments: args.clone(),
+                })
+            },
+        })
+        .expect("one call route");
+    ToolDispatcher::new(
+        Arc::new(registry),
+        swage_tool::permission::PermissionConfig {
+            allow: vec!["*".into()],
+            ..Default::default()
+        },
+        Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+        swage_tool::rate_limit::RateLimitConfig::default(),
+        Arc::new(LeakDetector::default()),
+        false,
+    )
+}
+
+/// Asks one thing more of a turn that has come to its end.
+struct AsksOnceMore;
+
+#[async_trait]
+impl swage_agent::continuation::ContinueTurn for AsksOnceMore {
+    async fn after_reply(
+        &self,
+        reply: swage_agent::continuation::CompletedReply<'_>,
+    ) -> Result<Option<swage_agent::continuation::Continuation>, AgentError> {
+        Ok(
+            (!reply.closing_account_due).then(|| swage_agent::continuation::Continuation {
+                prompt: "follow-up".into(),
+                text: swage_agent::continuation::ReplyText::OnlyWithWork { besides: "settle" },
+            }),
+        )
+    }
+}
+
+/// The request after the reply may not fit the model any more, or not be
+/// ready to send for another reason. The reply was given all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_reply_stands_when_what_follows_it_cannot_be_asked() {
+    use swage_agent::request_input::{Arrival, InputOffer, RequestInputs};
+
+    /// Fails to get any request but the first ready.
+    struct OnlyOnce;
+
+    #[async_trait]
+    impl RequestInputs for OnlyOnce {
+        async fn pending(
+            &self,
+            _: &swage_agent::context::TurnExecutionContext,
+            round: usize,
+            _: &[swage_core::ChatMessage],
+        ) -> Result<Vec<Arrival>, AgentError> {
+            if round > 1 {
+                return Err(AgentError::ContextTooLong);
+            }
+            Ok(Vec::new())
+        }
+
+        async fn offered(&self, _: Vec<InputOffer>) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(StreamingProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "Finished.".into(),
+            },
+        ]])))
+        .storage(storage.clone())
+        .request_inputs(Arc::new(OnlyOnce))
+        .continuation(Arc::new(AsksOnceMore))
+        .build()
+        .unwrap();
+    let (tx, _events) = mpsc::unbounded_channel();
+    let reply = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Begin", None),
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.response, "Finished.");
+    let turn = storage.get_turn(reply.turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.state, TurnState::Completed);
+}
+
+/// A turn whose reply says only that no account was given says so still once
+/// it has settled what it was asked next.
+#[tokio::test(flavor = "multi_thread")]
+async fn settling_what_follows_keeps_the_notice_that_no_account_was_given() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let calls = |name: &str| StreamChunk::ToolUse {
+        call_id: format!("call-{name}"),
+        name: name.into(),
+        arguments: json!({}),
+    };
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(StreamingProvider::new(vec![
+            vec![calls("counting")],
+            vec![],
+            vec![],
+            vec![calls("settle")],
+            vec![],
+        ])))
+        .storage(storage.clone())
+        .tool_dispatcher(settling_tools([Arc::new(CountingTool::new()) as _]))
+        .continuation(Arc::new(AsksOnceMore))
+        .build()
+        .unwrap();
+    let (tx, _events) = mpsc::unbounded_channel();
+    let reply = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Begin", None),
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.response,
+        swage_agent::closing_account::ENDED_WITHOUT_ACCOUNT
+    );
+}
+
+/// Work the agent goes back to is the reply's, and a Stop in the middle of it
+/// keeps what had been said of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_keeps_what_was_said_of_work_taken_up_after_the_reply() {
+    struct Stops(&'static str, CancellationToken);
+
+    #[async_trait]
+    impl Tool for Stops {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "Runs until the turn is stopped, which it is at once."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type":"object"})
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            self.1.cancel();
+            std::future::pending().await
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let request = test_request(topic.id, session.id, thread.id, "Begin", None);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(StreamingProvider::new(vec![
+            vec![StreamChunk::Delta {
+                content: "Finished.".into(),
+            }],
+            vec![
+                StreamChunk::Delta {
+                    content: " One more look.".into(),
+                },
+                StreamChunk::ToolUse {
+                    call_id: "call-look".into(),
+                    name: "look".into(),
+                    arguments: json!({}),
+                },
+            ],
+        ])))
+        .storage(storage.clone())
+        .tool_dispatcher(settling_tools([
+            Arc::new(Stops("look", request.cancellation_token.clone())) as _,
+        ]))
+        .continuation(Arc::new(AsksOnceMore))
+        .build()
+        .unwrap();
+    let (tx, _events) = mpsc::unbounded_channel();
+    let stopped = agent.process_turn_streaming(request, tx).await;
+    assert!(matches!(stopped, Err(AgentError::Cancelled)));
+    let turn = &storage.list_turns_by_thread(thread.id).await.unwrap()[0];
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(
+        turn.assistant_response.as_deref(),
+        Some("Finished. One more look.")
+    );
 }
 
 /// A final round that returns no text after tool rounds is answered with the

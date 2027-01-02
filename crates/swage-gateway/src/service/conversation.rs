@@ -99,6 +99,7 @@ pub(crate) fn message_view(
     turn_state: Option<WireTurnState>,
     tool_calls: Vec<ToolCallView>,
 ) -> Result<MessageView, GatewayError> {
+    let message = message.for_person();
     let parts = parts_in_no_recorded_order(message.role, &message.content, tool_calls);
     message_view_of_parts(message, turn_state, parts)
 }
@@ -578,6 +579,7 @@ impl TurnAccounts {
                     .get_mut(&turn_id)
                     .and_then(|inputs| inputs.next())
                     .flatten()
+                && message.person_text.is_none()
             {
                 accounts.submitted_content.insert(message.id, text);
             }
@@ -586,6 +588,7 @@ impl TurnAccounts {
     }
 
     fn view(&self, message: swage_storage::model::Message) -> Result<MessageView, GatewayError> {
+        let message = message.for_person();
         let turn_id = message.turn_id;
         let turn_state = turn_id
             .and_then(|turn_id| self.state.get(&turn_id))
@@ -1481,7 +1484,7 @@ impl ConversationService {
             .map(|message| {
                 self.storage
                     .registered_secret_values()
-                    .with_current(|secrets| message_preview(message.content, secrets))
+                    .with_current(|secrets| message_preview(message.for_person().content, secrets))
             });
         Ok(ConversationBranchResponse {
             child_thread_id: branch.child_thread_id,

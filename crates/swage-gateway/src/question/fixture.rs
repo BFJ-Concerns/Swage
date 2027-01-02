@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use swage_agent::context::TurnExecutionContext;
 use swage_storage::{ApprovalRequest, SessionStore, SqliteStorage, Storage, TopicStore};
 use uuid::Uuid;
 
@@ -70,16 +71,82 @@ pub(crate) async fn started() -> Fixture {
     }
 }
 
+pub(crate) async fn running(gateway: &Fixture, attended: bool) -> TurnExecutionContext {
+    running_with_destinations(gateway, attended, Vec::new()).await
+}
+
+pub(crate) async fn running_with_destinations(
+    gateway: &Fixture,
+    attended: bool,
+    delivery_targets: Vec<serde_json::Value>,
+) -> TurnExecutionContext {
+    use swage_storage::{
+        TurnState, TurnStore,
+        model::{NewTurn, TurnAttribution},
+    };
+
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        gateway.state.storage.as_ref(),
+        gateway.session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let turn = gateway
+        .storage
+        .create_attributed_turn(
+            NewTurn {
+                thread_id: thread.id,
+                agent_id: gateway.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("Pick a place".into()),
+                parent_turn_id: None,
+            },
+            TurnAttribution {
+                attended,
+                delivery_targets,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    TurnExecutionContext {
+        session_id: gateway.session_id,
+        thread_id: thread.id,
+        turn_id: turn.id,
+        topic_id: None,
+    }
+}
+
 impl Fixture {
     pub(crate) async fn ask_for_administrator(
         &self,
         session_id: Uuid,
         prompt: String,
     ) -> ApprovalRequest {
-        use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
+        use swage_protocol::client::question::QuestionSubject;
         use swage_protocol::client::resource::{Resource, ResourceItem};
-        use swage_storage::NewApprovalRequest;
         let subject = QuestionSubject::for_resource(&Resource::here(ResourceItem::Administrator));
+        self.ask_about(session_id, subject, prompt).await
+    }
+
+    /// Ask whether a change made in the conversation is to stay.
+    pub(crate) async fn ask_to_keep_a_change(&self) -> ApprovalRequest {
+        let subject = swage_protocol::client::question::QuestionSubject::KeepChange {
+            change: "the default model".into(),
+        };
+        self.ask_about(self.session_id, subject, "Keep the new model?".into())
+            .await
+    }
+
+    async fn ask_about(
+        &self,
+        session_id: Uuid,
+        subject: swage_protocol::client::question::QuestionSubject,
+        prompt: String,
+    ) -> ApprovalRequest {
+        use swage_protocol::client::question::QuestionOwner;
+        use swage_storage::NewApprovalRequest;
         let place = crate::question::question_place(&self.state, session_id)
             .await
             .unwrap();

@@ -1036,8 +1036,7 @@ async fn resumed_schedule_telegram_report_stops_before_next_part_when_destinatio
                     ReplyTargets {
                         replied: Vec::new(),
                         output: vec![(schedule.id, target)],
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )
@@ -1165,8 +1164,7 @@ async fn resumed_schedule_report_starts_no_further_destination_or_telegram_part_
                     ReplyTargets {
                         replied: Vec::new(),
                         output: vec![(schedule.id, first_target), (schedule.id, second_target)],
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )
@@ -1254,8 +1252,7 @@ async fn resumed_schedule_report_starts_no_further_destination_or_telegram_part_
                     ReplyTargets {
                         replied: Vec::new(),
                         output: vec![(tg_schedule.id, tg_target)],
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )
@@ -1386,8 +1383,7 @@ async fn a_resumed_telegram_schedule_withdrawn_while_get_me_is_in_flight_is_not_
                     ReplyTargets {
                         replied: Vec::new(),
                         output: vec![(schedule.id, tg_target)],
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )
@@ -1492,8 +1488,7 @@ async fn an_ordinary_completed_chat_reply_stops_sending_when_shutdown_begins() {
                     ReplyTargets {
                         replied: vec![first_target, second_target],
                         output: Vec::new(),
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )
@@ -1554,8 +1549,7 @@ async fn an_ordinary_completed_chat_reply_stops_sending_when_shutdown_begins() {
                     ReplyTargets {
                         replied: vec![tg_target],
                         output: Vec::new(),
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )
@@ -1606,8 +1600,7 @@ async fn an_ordinary_completed_chat_reply_stops_sending_when_shutdown_begins() {
                     ReplyTargets {
                         replied: vec![gm_target],
                         output: Vec::new(),
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )
@@ -1692,8 +1685,7 @@ async fn deleting_a_conversation_while_sending_a_prepared_reply_still_reaches_ev
                     ReplyTargets {
                         replied: vec![first_target, second_target],
                         output: Vec::new(),
-                        withheld_output: Vec::new(),
-                        unresolved: false,
+                        ..Default::default()
                     },
                 )],
             )

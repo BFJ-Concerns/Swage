@@ -3956,6 +3956,11 @@ act in your place in another conversation. `secret`,
 remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
+**Asking you** — `ask_person` puts questions to you, which wait for your answer
+or leave the agent at work, and changes or takes back the open ones. An agent in
+a conversation or a schedule's run has it without a grant; see [When an agent
+asks you something](agents-and-permissions.md#when-an-agent-asks-you-something).
+
 **Logins** — `login` lists the logins the agent may use, without their
 values, and asks you to store one it lacks; see [Logins](#logins).
 

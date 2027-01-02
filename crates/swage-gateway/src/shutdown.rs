@@ -22,7 +22,7 @@ use swage_storage::store::{Storage, TopicStore};
 
 use crate::state::AppState;
 
-pub(crate) const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the turn was running.";
+pub(crate) use swage_storage::{TURN_RECOVERY_REASON, TURN_SHUTDOWN_REASON};
 
 /// The one line added to a conversation after a restart its agent asked for
 /// completes and the gateway is running again.
@@ -136,10 +136,6 @@ pub(crate) async fn announce_completed_restart(
     crate::service::announce_session_updated(&state.broadcast, requester.session_id);
     Ok(true)
 }
-
-/// Why start-up recovery interrupted a turn: the gateway stopped under it
-/// without recording its ending.
-pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
 
 pub(crate) const SCHEDULE_INTERRUPTION_REASON: &str =
     "Swage stopped while this run was going, so it did not finish. It is not run again by itself.";

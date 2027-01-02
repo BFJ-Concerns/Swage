@@ -315,6 +315,7 @@ fn choose(sizes: &[ToolDefinitionReport], window: usize) -> BTreeSet<String> {
     let mut chosen = BTreeSet::new();
     for name in [
         SKILL_ACTIVATE_TOOL,
+        crate::agent_questions::words::TOOL,
         "memory_save",
         "delegate",
         "file_read",

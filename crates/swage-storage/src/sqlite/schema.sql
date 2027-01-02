@@ -334,6 +334,8 @@ CREATE TABLE channel_inbound_messages (
     sent_at        TEXT,
     external_message_id INTEGER,
     reply_to_message_id INTEGER,
+    reply_to_agent_question INTEGER NOT NULL DEFAULT 0 CHECK (reply_to_agent_question IN (0, 1)),
+    reply_to_question_code TEXT,
     UNIQUE (integration, account, external_id)
 );
 
@@ -370,12 +372,14 @@ CREATE TABLE schedule_deliveries (
     PRIMARY KEY (run_id, position)
 );
 
--- Keep only the return addresses of a message deleted while queued.
+-- Keep only the return addresses of a message deleted while queued, and what
+-- they depend on: an agent's question's links, and the schedules it answered.
 CREATE TABLE discarded_chat_inputs (
     id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL,
     targets TEXT NOT NULL,
-    message_ids TEXT NOT NULL
+    message_ids TEXT NOT NULL,
+    turn_options TEXT
 );
 
 -- A reply leaves here in the same transaction that logs the receipt.
@@ -386,6 +390,7 @@ CREATE TABLE pending_chat_deliveries (
     session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
     turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
     schedule_id TEXT,
+    required_links TEXT NOT NULL DEFAULT '[]',
     target_json TEXT NOT NULL,
     content TEXT NOT NULL,
     sending INTEGER NOT NULL DEFAULT 0 CHECK (sending IN (0, 1))
@@ -542,6 +547,8 @@ CREATE TRIGGER trg_audit_payload_released
 
 CREATE TABLE messages (
     workflow_run_id TEXT,
+    -- What a person reads in place of content that was worded for the model.
+    person_text  TEXT,
     id           TEXT    NOT NULL PRIMARY KEY,
     client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -2297,3 +2304,38 @@ CREATE TABLE turn_graph_revisions (
 
 CREATE UNIQUE INDEX turn_graph_revisions_one_active
         ON turn_graph_revisions(activation) WHERE activation = 'active';
+
+-- The record includes earlier wording for replies that crossed an edit.
+-- Questions follow the turn when its conversation is removed or cut.
+CREATE TABLE agent_questions (
+    id TEXT PRIMARY KEY NOT NULL,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    record TEXT NOT NULL CHECK (json_valid(record)),
+    open INTEGER GENERATED ALWAYS AS (json_extract(record, '$.view.progress.status') = 'open'),
+    due INTEGER GENERATED ALWAYS AS (json_array_length(record, '$.arrivals') > 0)
+);
+CREATE INDEX agent_questions_by_turn ON agent_questions(turn_id);
+CREATE INDEX agent_questions_open ON agent_questions(open) WHERE open;
+CREATE INDEX agent_questions_due ON agent_questions(due) WHERE due;
+
+-- A linked chat still shows a question after its conversation is deleted. Keep
+-- when it was shown and closed, and none of its words, so that a "yes" meant
+-- for it is never taken for permission. A question the chat answered itself
+-- needs no such record.
+CREATE TABLE removed_question_copies (
+    chat TEXT NOT NULL,
+    copy TEXT NOT NULL CHECK (json_valid(copy)),
+    closed_at TEXT NOT NULL
+);
+CREATE INDEX removed_question_copies_by_chat ON removed_question_copies(chat);
+
+CREATE TRIGGER trg_agent_question_removed AFTER DELETE ON agent_questions
+BEGIN
+    INSERT INTO removed_question_copies (chat, copy, closed_at)
+    SELECT json_extract(c.value, '$.chat'), c.value,
+           COALESCE(json_extract(OLD.record, '$.closed_at'),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    FROM json_each(OLD.record, '$.chats') c
+    WHERE json_extract(c.value, '$.chat')
+          IS NOT json_extract(OLD.record, '$.answered_from');
+END;

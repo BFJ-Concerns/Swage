@@ -2,6 +2,7 @@
 //! (web frontend, CLI, desktop shell) over HTTP and WebSocket.
 
 pub mod access;
+pub mod agent_question;
 pub mod approval;
 pub mod browser_page;
 pub mod channel;
@@ -183,6 +184,8 @@ pub struct ClientSurface {
     browser_page_input_response: browser_page::BrowserPageInputResponse,
     close_browser_page: browser_page::CloseBrowserPageRequest,
     close_browser_page_response: browser_page::CloseBrowserPageResponse,
+    agent_questions: agent_question::AgentQuestions,
+    respond_to_question: agent_question::RespondToQuestion,
     pending_questions: crate::hosting::ApprovalListResponse,
     answer_pending_question: crate::hosting::ApprovalDecisionRequest,
     pending_question_answer: crate::hosting::ApprovalDecisionResponse,

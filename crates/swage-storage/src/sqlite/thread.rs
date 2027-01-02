@@ -89,6 +89,7 @@ struct BranchMessage {
     transcript_only: bool,
     client_id: Option<String>,
     workflow_run_id: Option<String>,
+    person_text: Option<String>,
     branch_input_source_id: Option<String>,
 }
 
@@ -623,7 +624,7 @@ impl ThreadStore for SqliteStorage {
                 "SELECT m.turn_id, m.role, m.content, m.position, m.agent_id, m.tool_call_id,
                         m.tool_name, m.created_at, m.attachments, m.origin, m.delivered,
                         m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id), m.workflow_run_id,
-                        r.message_id IS NOT NULL, m.id
+                        r.message_id IS NOT NULL, m.id, m.person_text
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
                  LEFT JOIN steering_receipts r ON r.message_id = m.id
@@ -652,6 +653,7 @@ impl ThreadStore for SqliteStorage {
                         transcript_only: row.get(11)?,
                         client_id: row.get(12)?,
                         workflow_run_id: row.get(14)?,
+                        person_text: row.get(17)?,
                         branch_input_source_id: row.get(13)?,
                     })
                 },
@@ -923,6 +925,7 @@ impl ThreadStore for SqliteStorage {
                     client_id,
                     branch_input_source_id,
                     workflow_run_id,
+                    person_text,
                 } = row;
                 let child_turn_id = turn_id
                     .as_deref()
@@ -935,8 +938,8 @@ impl ThreadStore for SqliteStorage {
                 record_ids.insert(id, child_id);
                 let child_message_id = child_id.to_string();
                 tx.execute(
-                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, branch_input_source_id, workflow_run_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, branch_input_source_id, workflow_run_id, person_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                     params![
                         child_message_id,
                         child_thread_id.to_string(),
@@ -955,6 +958,7 @@ impl ThreadStore for SqliteStorage {
                         client_id,
                         branch_input_source_id,
                         workflow_run_id,
+                        person_text,
                     ],
                 )?;
                 if steered {

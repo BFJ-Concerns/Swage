@@ -284,7 +284,7 @@ impl Drop for AbortTaskOnDrop {
 /// completion with no reply text, reasoning or tool call carries no output.
 /// Either is a provider failure unless an explicit finish cause names an
 /// output limit, a content filter or a refusal, which must reach the caller
-/// unchanged.
+/// unchanged, or the caller takes silence for an answer.
 #[derive(Default)]
 pub(crate) struct ModelOutputWitness {
     pub(crate) saw_output: bool,
@@ -295,8 +295,9 @@ pub(crate) struct ModelOutputWitness {
 
 impl ModelOutputWitness {
     /// Record `chunk`, returning it to forward, or `None` when it is a
-    /// completion without model output that names no cause for having none:
-    /// an output limit, a content filter or a refusal.
+    /// completion without model output that names no cause for having none
+    /// (an output limit, a content filter or a refusal) and whose caller
+    /// does not take silence for an answer.
     pub(crate) fn observe(&mut self, chunk: StreamChunk) -> Option<StreamChunk> {
         self.saw_output |= contains_user_visible_content(&chunk);
         match &chunk {
@@ -308,7 +309,9 @@ impl ModelOutputWitness {
                         | swage_core::FinishReason::Refusal,
                     ),
             } => self.completed = true,
-            StreamChunk::Done { .. } if !self.saw_output => return None,
+            StreamChunk::Done { .. } if !self.saw_output && !crate::silence::is_taken() => {
+                return None;
+            }
             StreamChunk::Done { .. } => self.completed = true,
             _ => {}
         }
@@ -401,13 +404,17 @@ where
     let withdrawn = crate::withdrawal::child_of_current();
     let withdraw_on_drop = withdrawn.clone().drop_guard();
     let departing = crate::departure::Departing::current();
+    let silence_taken = crate::silence::is_taken();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         // OpenAI streams can have large futures. Pass a pointer through
         // the task-local scopes so their poll frames fit a worker stack.
         let stream = Box::pin(forwarder(tx));
         let mut task = Some(AbortTaskOnDrop(tokio::spawn(purpose.carried(
-            crate::withdrawal::within(withdrawn, departing.carry(stream)),
+            crate::silence::within(
+                silence_taken,
+                crate::withdrawal::within(withdrawn, departing.carry(stream)),
+            ),
         ))));
         futures::stream::poll_fn(move |cx| {
             let _ = &withdraw_on_drop;

@@ -8,6 +8,8 @@
   how its agent will run.
 -->
 <script lang="ts">
+  import AgentQuestionCard from "./AgentQuestionCard.svelte";
+  import { followQuestions } from "../agent-questions.svelte";
   import ApprovalCard from "./ApprovalCard.svelte";
   import Icon from "./Icon.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
@@ -356,7 +358,11 @@
   let logins: SessionLogins | undefined = $state();
   let loginShowing = $state(false);
   let loginDeferred = $state(false);
-  const overFoot = $derived(Boolean(waitingQuestion) || (loginShowing && Boolean(activeConversation)));
+  const questions = followQuestions(() => {
+    const thread = activeThreadId ?? activeConversation?.root_thread_id;
+    return thread && activeConversation ? { thread, session: activeConversation.id } : null;
+  });
+  const overFoot = $derived(questions.open.length > 0 || questions.failed || Boolean(waitingQuestion) || (loginShowing && Boolean(activeConversation)));
   // How tall that stands, so the conversation can be scrolled clear of it.
   let questionHeight = $state(0);
   let foot: HTMLElement | undefined = $state();
@@ -568,6 +574,7 @@
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
   <div class="transcript" style:--question-height={overFoot ? `${questionHeight}px` : undefined}>
   <MessageDisplay
+    questionHistory={questions.history}
     {actions}
     store={conversationStore}
     {streamingStore}
@@ -596,6 +603,12 @@
         {/key}
       {/if}
       {#if activeConversation}
+        {#if questions.failed}
+          <div class="float" role="alert">Could not check for questions. <button class="btn small" onclick={questions.refresh}>Retry</button></div>
+        {/if}
+        {#each questions.open as question (question.id)}
+          <AgentQuestionCard {question} refresh={questions.refresh} besideComposer />
+        {/each}
         <div hidden={Boolean(waitingQuestion)}>
           <SessionLogins bind:this={logins} bind:showing={loginShowing} bind:deferred={loginDeferred} sessionId={activeConversation.id} agentId={activeConversation.agent_id} agents={agentDefinitions} />
         </div>

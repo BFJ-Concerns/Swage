@@ -66,6 +66,8 @@ pub(crate) async fn carried_by(
             carried.add_work(&QueuedTurnOptions {
                 resume_schedules: options.resume_schedules.clone(),
                 resume_schedule_routing: options.resume_schedule_routing.clone(),
+                question_links: options.question_links.clone(),
+                answered_from: options.answered_from.clone(),
                 ..Default::default()
             });
         } else {
@@ -168,7 +170,8 @@ async fn schedules_of_turn(state: &AppState, turn_id: Uuid) -> Result<Vec<Uuid>,
     Ok(schedules)
 }
 
-async fn schedule_routing_of_turn(
+/// The runs admitted to this turn, including work resumed from earlier runs.
+pub(crate) async fn schedule_routing_of_turn(
     state: &AppState,
     turn_id: Uuid,
 ) -> Result<Vec<ResumedScheduleRouting>, GatewayError> {
@@ -221,13 +224,21 @@ pub(crate) struct Answered<'a> {
     /// The schedules the work was done for.
     pub(crate) schedules: &'a [Uuid],
     /// Authorised delivery routing captured when the scheduled work began.
-    /// `None` only when carried from a release that did not snapshot routing.
+    /// What the asking turn's own runs recorded is added to it, so `None` does
+    /// for work that always names its turn, and for what was carried from a
+    /// release that did not snapshot routing.
     pub(crate) schedule_routing: Option<&'a [ResumedScheduleRouting]>,
     /// The chats the question was put in. They hear the reply too, unless the
     /// work was a schedule's, whose own destinations have it.
     pub(crate) asked_at: Vec<PendingChannelOrigin>,
+    /// The chat that gave the answer. It hears how the work ended even where
+    /// the work is a schedule's, whose destinations have only its reports.
+    pub(crate) answered_from: Option<PendingChannelOrigin>,
     /// What the agent is told.
     pub(crate) word: &'a str,
+    /// What the conversation shows the person in place of `word`, where that
+    /// is worded for the agent alone.
+    pub(crate) shown: Option<String>,
 }
 
 /// Start the conversation again in the branch that asked.
@@ -236,6 +247,18 @@ pub(crate) async fn take_up(
     conversation: Uuid,
     answered: Answered<'_>,
 ) -> Result<(), GatewayError> {
+    queue_answer(state, conversation, answered, MessageOrigin::Platform, None).await
+}
+
+/// The same durable queue entry can join a live turn or start its
+/// successor. Only the person's own answers are candidates for steering.
+pub(crate) async fn queue_answer(
+    state: &AppState,
+    conversation: Uuid,
+    answered: Answered<'_>,
+    origin: MessageOrigin,
+    question_links: Option<&[swage_storage::agent_questions::QuestionLink]>,
+) -> Result<(), GatewayError> {
     let Answered {
         kind,
         id,
@@ -243,7 +266,9 @@ pub(crate) async fn take_up(
         schedules,
         schedule_routing,
         asked_at,
+        answered_from,
         word,
+        shown,
     } = answered;
     let Some(AskingPlace {
         thread,
@@ -253,6 +278,15 @@ pub(crate) async fn take_up(
     else {
         return Ok(());
     };
+    options.person_text = shown;
+    options.answered_from = answered_from.into_iter().collect();
+    // An edit can give a question to another turn. That turn's work and
+    // limits apply, but it cannot add its own schedules to this exchange.
+    if let Some(links) = question_links {
+        options.question_links = Some(links.to_vec());
+        options.resume_schedules.clear();
+        options.resume_schedule_routing.clear();
+    }
     options.resume_schedules.extend_from_slice(schedules);
     if let Some(entries) = schedule_routing {
         for entry in entries {
@@ -264,12 +298,14 @@ pub(crate) async fn take_up(
     let limits = limits_of(state, turn.as_ref(), schedules).await?;
     let (attended, mut delivery_targets) = match turn {
         Some(turn) => {
-            options
-                .resume_schedules
-                .extend(schedules_of_turn(state, turn.id).await?);
-            for entry in schedule_routing_of_turn(state, turn.id).await? {
-                if !options.resume_schedule_routing.contains(&entry) {
-                    options.resume_schedule_routing.push(entry);
+            if question_links.is_none() {
+                options
+                    .resume_schedules
+                    .extend(schedules_of_turn(state, turn.id).await?);
+                for entry in schedule_routing_of_turn(state, turn.id).await? {
+                    if !options.resume_schedule_routing.contains(&entry) {
+                        options.resume_schedule_routing.push(entry);
+                    }
                 }
             }
             asked_from(state, &turn).await?
@@ -286,6 +322,11 @@ pub(crate) async fn take_up(
     };
     options.resume_schedules.sort_unstable();
     options.resume_schedules.dedup();
+    if options.question_links.is_some() && !options.resume_schedules.is_empty() {
+        // A scheduled question only resumes delivery through the schedule,
+        // even when the run shared its turn with a chat message.
+        delivery_targets.clear();
+    }
     if options.resume_schedules.is_empty() {
         let chats: Vec<_> = asked_at.into_iter().map(ReplyDestination::linked).collect();
         for target in crate::channel_gateway::stored_destinations(&chats)? {
@@ -293,6 +334,10 @@ pub(crate) async fn take_up(
                 delivery_targets.push(target);
             }
         }
+    }
+    let found_holding = state.turn_ownership.session(conversation).holder().await;
+    if origin == MessageOrigin::User && attended && found_holding == asked_in {
+        options.steer_turn_id = asked_in;
     }
     let receipt = NewAuditEvent {
         id: format!("answer-queued-{id}"),
@@ -306,7 +351,7 @@ pub(crate) async fn take_up(
     let input = NewQueuedTurnInput {
         session_id: conversation,
         thread_id: thread.id,
-        origin: MessageOrigin::Platform,
+        origin,
         content: word.to_owned(),
         attended,
         turn_options: Some(options),
@@ -320,7 +365,6 @@ pub(crate) async fn take_up(
         channel_message_ids: Vec::new(),
         limits_handed_on: limits.stored(),
     };
-    let found_holding = state.turn_ownership.session(conversation).holder().await;
     let state = state.clone();
     tokio::spawn(async move {
         crate::turn_queue::queue_arrival(

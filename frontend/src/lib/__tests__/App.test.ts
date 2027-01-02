@@ -144,6 +144,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   selectWebActions: vi.fn(async () => ({ modules: {} })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
   listLoginRequests: vi.fn(async () => ({ requests: [] })),
+  listAgentQuestions: vi.fn(async () => ({ questions: [] })),
 }));
 // Most journeys drive the page through the stand-in above. One about the
 // connection itself puts the real client here, over the mock socket.

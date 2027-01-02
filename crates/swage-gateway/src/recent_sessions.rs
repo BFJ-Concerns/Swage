@@ -43,6 +43,14 @@ pub async fn list_recent_sessions(
             (topic.id, (topic.client_topic_id(), name))
         })
         .collect();
+    let waiting: std::collections::HashSet<_> = state
+        .storage
+        .agent_questions(swage_storage::agent_questions::Scope::Open)
+        .await?
+        .into_iter()
+        .filter(|q| q.view.waiting)
+        .map(|q| q.view.session_id)
+        .collect();
     let mut names = ListedNames::new(state);
     let mut project = async |activity: &SessionActivity| -> Result<RecentSession, GatewayError> {
         let (topic_id, topic_name) = scopes
@@ -51,6 +59,7 @@ pub async fn list_recent_sessions(
             .unwrap_or((None, "General".to_string()));
         let workflow_worker = names.worker_of(activity).await?;
         Ok(RecentSession {
+            awaiting_answer: waiting.contains(&activity.session.id),
             id: activity.session.id,
             topic_id,
             topic_name,

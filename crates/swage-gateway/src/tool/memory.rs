@@ -8,7 +8,7 @@
 //! keeps what was there, an edit replaces one quoted passage, a delete takes
 //! one entry — so a call made in the middle of other work cannot lose what
 //! it did not mention. They declare themselves a person's conversation's
-//! alone (`Tool::person_conversation_only`): memory holds what the operator
+//! alone (`Tool::serves`): memory holds what the operator
 //! stated, and a delegated child, a workflow worker or a scheduled run
 //! hears a brief, never the operator.
 //!
@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use swage_core::{ScopeLocation, ToolError};
 use swage_storage::{MessageHistory, MessageOrigin};
 use swage_tool::context::ToolContext;
+use swage_tool::tool::Audience;
 
 use crate::memory::{
     MEMORY_CURATOR_AGENT_ID, MemoryEntry, MemoryReference, delete_entry, hold_changes, read_entry,
@@ -515,8 +516,8 @@ impl Tool for MemorySaveTool {
         true
     }
 
-    fn person_conversation_only(&self) -> bool {
-        true
+    fn serves(&self, audience: Audience) -> bool {
+        audience == Audience::Person
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -630,8 +631,8 @@ impl Tool for MemoryEditTool {
         true
     }
 
-    fn person_conversation_only(&self) -> bool {
-        true
+    fn serves(&self, audience: Audience) -> bool {
+        audience == Audience::Person
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -743,8 +744,8 @@ impl Tool for MemoryDeleteTool {
         true
     }
 
-    fn person_conversation_only(&self) -> bool {
-        true
+    fn serves(&self, audience: Audience) -> bool {
+        audience == Audience::Person
     }
 
     /// Resolve the entry, remove it, and record the removal under its own
@@ -1085,11 +1086,13 @@ mod tests {
     fn the_tools_that_change_one_entry_are_a_person_s_conversation_s_alone() {
         let changing: [&dyn Tool; 3] = [&MemorySaveTool, &MemoryEditTool, &MemoryDeleteTool];
         for tool in changing {
-            assert!(tool.person_conversation_only(), "{}", tool.name());
+            assert!(tool.serves(Audience::Person), "{}", tool.name());
+            assert!(!tool.serves(Audience::Schedule), "{}", tool.name());
+            assert!(!tool.serves(Audience::Other), "{}", tool.name());
             assert_eq!(tool.platform_holder(), None, "{}", tool.name());
         }
-        assert!(!MemoryReadTool.person_conversation_only());
-        assert!(!MemoryWriteTool.person_conversation_only());
+        assert!(MemoryReadTool.serves(Audience::Other));
+        assert!(MemoryWriteTool.serves(Audience::Other));
     }
 
     #[tokio::test(flavor = "multi_thread")]

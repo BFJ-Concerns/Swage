@@ -49,6 +49,7 @@ type MountedComponent = ReturnType<typeof mount>;
 vi.mock("../lib/protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/protocol/client")>(),
   listLoginRequests: async () => ({ requests: [] }),
+  listAgentQuestions: async () => ({ questions: [] }),
   selectWebActions: async () => ({ modules: {} }),
 }));
 

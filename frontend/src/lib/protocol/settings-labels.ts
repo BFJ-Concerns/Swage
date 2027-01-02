@@ -17,6 +17,7 @@ export const settingsLabels = {
   "generation_presets.*.stop_sequences": "Stop sequences",
   "generation_presets.*.temperature": "Temperature",
   "hitl": "Approval defaults",
+  "hitl.question_minutes": "Wait for your answer",
   "hitl.timeout": "Approval timeout",
   "hitl.timeout_policy": "Timeout policy",
   "light_model": "Light work model",

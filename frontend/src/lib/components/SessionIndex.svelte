@@ -154,7 +154,7 @@
     if (entry.automated.length === 0) return false;
     // Folded until opened, except while one of them is at work or waiting.
     return groupExpanded[entryKey(entry)]
-      ?? entry.automated.some((session) => session.has_running_turn || session.awaiting_approval);
+      ?? entry.automated.some((session) => session.has_running_turn || session.awaiting_approval || session.awaiting_answer);
   }
 
   function toggleGroup(entry: RecentSessionsEntry): void {
@@ -179,7 +179,7 @@
 
   function latestOutcome(entry: RecentSessionsEntry): string {
     const latest = entry.automated[0];
-    if (latest.awaiting_approval) return "Waiting for your answer";
+    if (latest.awaiting_approval || latest.awaiting_answer) return "Waiting for your answer";
     if (latest.has_running_turn) return "Running";
     const outcome = sessionOutcomeLabel(latest.latest_turn_state);
     if (outcome) return outcome;
@@ -220,13 +220,13 @@
   /** The one mark a row carries: what most needs the person's eye. */
   function markFor(session: RecentSession | null): Mark {
     if (!session) return "quiet";
-    if (session.awaiting_approval) return "waiting";
+    if (session.awaiting_approval || session.awaiting_answer) return "waiting";
     if (session.has_running_turn) return "running";
     return sessionInTrouble(session.latest_turn_state) ? "trouble" : "quiet";
   }
 
   function stateWords(session: RecentSession): string | null {
-    if (session.awaiting_approval) return "Waiting for your answer";
+    if (session.awaiting_approval || session.awaiting_answer) return "Waiting for your answer";
     if (session.has_running_turn) return "Running";
     return sessionOutcomeLabel(session.latest_turn_state);
   }

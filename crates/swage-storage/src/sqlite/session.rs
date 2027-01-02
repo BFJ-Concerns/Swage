@@ -155,7 +155,7 @@ const SESSION_ACTIVITY_COLUMNS: &str = "
 // Search needs just the label, without ranking messages and turns
 // across every session for each conversation on the page.
 const OPENING_MESSAGE: &str = "(
-        SELECT messages.content
+        SELECT COALESCE(messages.person_text, messages.content)
         FROM threads JOIN messages ON messages.thread_id = threads.id
         WHERE threads.session_id = sessions.id
           AND messages.origin = 'user'
@@ -173,7 +173,8 @@ const PREVIEW_ORDER: &str = "messages.created_at DESC, messages.position DESC";
 fn session_activity_join() -> String {
     format!("
     LEFT JOIN (
-        SELECT threads.session_id, messages.created_at, messages.content,
+        SELECT threads.session_id, messages.created_at,
+               COALESCE(messages.person_text, messages.content) AS content,
                ROW_NUMBER() OVER (
                    PARTITION BY threads.session_id
                    ORDER BY {PREVIEW_ORDER}
@@ -584,7 +585,7 @@ impl SessionStore for SqliteStorage {
         self.with_conn(move |conn| {
             conn.query_row(
                 &format!(
-                    "SELECT messages.content
+                    "SELECT COALESCE(messages.person_text, messages.content)
                           FROM threads JOIN messages ON messages.thread_id = threads.id
                           WHERE threads.session_id = ?1 AND {PREVIEW_ELIGIBLE}
                           ORDER BY {PREVIEW_ORDER} LIMIT 1"

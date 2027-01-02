@@ -14,6 +14,7 @@
 pub mod access;
 pub mod agent_definitions;
 pub mod agent_messages;
+pub mod agent_questions;
 pub mod approvals;
 pub mod attachments;
 pub mod browser_pages;

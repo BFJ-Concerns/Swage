@@ -820,6 +820,14 @@ pub(crate) fn turn_permissions(
             rules.allow.push(shell.to_owned());
         }
     }
+    // Asking the person needs no grant, only that nobody has switched it off.
+    let asking = crate::agent_questions::words::TOOL;
+    if names.contains(asking)
+        && !denies_name(&rules.deny, asking, |_, _| false)
+        && !grants(&rules.allow, &rules.deny, asking, |_, _| false)
+    {
+        rules.allow.push(asking.to_owned());
+    }
     rules
 }
 

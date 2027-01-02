@@ -761,6 +761,10 @@ pub struct SessionWorkflowWorker {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct RecentSession {
+    /// An agent is waiting for information. This grants no permissions.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub awaiting_answer: bool,
     pub id: Uuid,
     /// Absent for a session in the general scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]

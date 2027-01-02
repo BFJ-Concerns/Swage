@@ -631,3 +631,67 @@ async fn a_correction_is_taken_by_the_request_that_carried_it_when_requests_are_
         assert!(!untaken().await);
     }
 }
+
+/// The person's message lets a waiting agent go on until the agent has read
+/// it. One that was in a request was read by whatever the reply to it asks,
+/// though nothing may show so yet. An installed program is handed a message
+/// before its model sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_waits_once_the_message_before_it_was_in_a_request() {
+    use crate::agent_questions::{AgentQuestionStore, Change, Edit};
+    use swage_protocol::client::agent_question::QuestionWording;
+
+    for (offered, in_program, waits) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let (storage, session, thread) =
+            session_and_thread_in(SqliteStorage::in_memory().unwrap()).await;
+        let turn = running(&storage, thread).await;
+        if in_program {
+            let program = crate::NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(session),
+                entity_kind: "turn".into(),
+                entity_id: turn.to_string(),
+                event_kind: crate::INSTALLED_PROGRAM_TURN_EVENT.into(),
+                summary: "The turn runs in an installed program".into(),
+                metadata: json!({}),
+            };
+            crate::AuditStore::create_audit_event(&storage, program)
+                .await
+                .unwrap();
+        }
+        let mut input = correction(session, thread, turn, "Paint the old one");
+        input.turn_options = Some(QueuedTurnOptions {
+            steer_turn_id: Some(turn),
+            ..QueuedTurnOptions::message_instead()
+        });
+        let message = storage.enqueue_turn_input(input).await.unwrap();
+        if offered {
+            let in_request = vec![offer(turn, message.id, 1, 0)];
+            storage.offer_steering(in_request).await.unwrap();
+        }
+        let ask = Change::Edit {
+            turn,
+            hold: true,
+            edits: vec![Edit::Ask {
+                wording: QuestionWording {
+                    question: "Which colour?".into(),
+                    suggestions: Vec::new(),
+                    multiple: false,
+                },
+                wait: true,
+            }],
+            route: Default::default(),
+            minutes: None,
+        };
+        let asked = storage.change_agent_questions(ask).await.unwrap().unwrap();
+        assert_eq!(
+            asked[0].holds_call(),
+            waits,
+            "offered: {offered}, in a program: {in_program}"
+        );
+    }
+}

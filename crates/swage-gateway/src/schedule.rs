@@ -47,6 +47,7 @@ use swage_storage::{
 
 use crate::channel_gateway::{
     DeliveryRoutingRequest, DeliveryTarget, reason_words, resolve_delivery_targets,
+    targets_named_by,
 };
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
@@ -2968,7 +2969,7 @@ pub(crate) fn routing_targets(
         .map_err(|error| {
             GatewayError::ValidationError(format!("invalid stored delivery routing: {error}"))
         })?;
-    resolve_delivery_targets(None, routing)
+    targets_named_by(None, routing)
 }
 
 async fn skip_run(

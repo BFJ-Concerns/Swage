@@ -7,7 +7,7 @@ use serde_json::Value;
 use swage_core::{ToolDefinition, ToolError};
 use swage_protocol::client::conversation::ToolInvocation;
 
-use crate::tool::Tool;
+use crate::tool::{Audience, Tool};
 
 /// The tools a turn offers, and which of their parameters resolve
 /// a `secret://` reference.
@@ -79,6 +79,7 @@ const PROTECTED_NAMES: &[&str] = &[
     "wake_me_later",
     "model_list",
     "login",
+    "ask_person",
     "plugin_package",
 ];
 
@@ -232,10 +233,9 @@ impl ToolRegistry {
     }
 
     /// The registry as one agent sees it in one session: every tool except
-    /// those a different platform agent holds (`Tool::platform_holder`) and,
-    /// unless a person opened the session to talk to the agent, those that
-    /// serve only such a conversation (`Tool::person_conversation_only`).
-    pub fn for_agent(&self, agent_id: &str, person_conversation: bool) -> Self {
+    /// those a different platform agent holds (`Tool::platform_holder`) and
+    /// those that do not serve whom the session works for (`Tool::serves`).
+    pub fn for_agent(&self, agent_id: &str, audience: Audience) -> Self {
         Self {
             tools: self
                 .tools
@@ -243,7 +243,7 @@ impl ToolRegistry {
                 .filter(|(_, tool)| {
                     tool.platform_holder()
                         .is_none_or(|holder| holder == agent_id)
-                        && (person_conversation || !tool.person_conversation_only())
+                        && tool.serves(audience)
                 })
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
@@ -492,11 +492,11 @@ mod tests {
             .unwrap();
         registry.register(Arc::new(HeldTool)).unwrap();
 
-        let curator = registry.for_agent("memory-curator", false);
+        let curator = registry.for_agent("memory-curator", Audience::Other);
         assert!(curator.get("held_by_curator").is_some());
         assert!(curator.get("open_tool").is_some());
 
-        let other = registry.for_agent("gateway", true);
+        let other = registry.for_agent("gateway", Audience::Person);
         assert!(
             other.get("held_by_curator").is_none(),
             "no other agent sees a held tool, before any permission is consulted"
@@ -522,8 +522,8 @@ mod tests {
             json!({"type": "object", "properties": {}})
         }
 
-        fn person_conversation_only(&self) -> bool {
-            true
+        fn serves(&self, audience: Audience) -> bool {
+            audience == Audience::Person
         }
 
         async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -539,15 +539,17 @@ mod tests {
             .unwrap();
         registry.register(Arc::new(PersonConversationTool)).unwrap();
 
-        let conversation = registry.for_agent("gateway", true);
+        let conversation = registry.for_agent("gateway", Audience::Person);
         assert!(conversation.get("for_the_person").is_some());
 
-        let unattended = registry.for_agent("gateway", false);
-        assert!(
-            unattended.get("for_the_person").is_none(),
-            "a session nobody opened to talk in never sees it, before any permission"
-        );
-        assert!(unattended.get("open_tool").is_some());
+        for audience in [Audience::Schedule, Audience::Other] {
+            let elsewhere = registry.for_agent("gateway", audience);
+            assert!(
+                elsewhere.get("for_the_person").is_none(),
+                "a session nobody opened to talk in never sees it, before any permission"
+            );
+            assert!(elsewhere.get("open_tool").is_some());
+        }
     }
 
     #[async_trait]

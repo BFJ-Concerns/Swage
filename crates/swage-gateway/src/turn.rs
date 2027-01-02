@@ -2053,7 +2053,7 @@ async fn coordinate_turn(
             state,
             &config,
             &agent_config.agent_id,
-            is_person_conversation(&session.origin),
+            context::audience(&session.origin),
             session.metadata.as_ref(),
             Some(topic_id),
             Some(CompletionAttribution {

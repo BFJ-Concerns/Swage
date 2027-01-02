@@ -109,9 +109,9 @@ pub(crate) async fn leave(
     let earlier = match place.schedule_id {
         Some(schedule_id) if !super::validity::is_limits_change(&question.subject) => {
             let schedule_access = match state.storage.get_schedule(schedule_id).await? {
-                Some(schedule) => {
-                    Some(super::validity::run_access_for_schedule(state, &schedule).await?)
-                }
+                Some(schedule) => Some(
+                    Box::pin(super::validity::run_access_for_schedule(state, &schedule)).await?,
+                ),
                 None => None,
             };
             let covers = |grant: &QuestionSubject, asked: &QuestionSubject| match &schedule_access {
@@ -936,7 +936,9 @@ async fn take_up_again(
             schedules: schedule.as_slice(),
             schedule_routing: schedule_routing.as_deref(),
             asked_at,
+            answered_from: None,
             word: &allowed_message(question, question.allowed_for.unwrap_or_default()),
+            shown: None,
         },
     )
     .await

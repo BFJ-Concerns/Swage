@@ -310,6 +310,9 @@ pub(super) async fn launch_turn_runtime(
         admission,
     } = launch;
     let dispatcher = tools_offered(config, dispatcher, report_json);
+    let can_ask = dispatcher
+        .offered_tools()
+        .contains(crate::agent_questions::words::TOOL);
     let provider = crate::startup::selected_model_provider(state, config).await;
     let mut agent_config = agent_config;
     let runs_installed_program = config.default_provider_protocol().runs_installed_program();
@@ -338,6 +341,12 @@ pub(super) async fn launch_turn_runtime(
         .context_transfer_config(config.runtime.communication.context_transfer.clone());
     if let Some(inputs) = corrections {
         agent_builder = agent_builder.request_inputs(inputs);
+    }
+    if can_ask {
+        agent_builder = agent_builder.continuation(Arc::new(crate::agent_questions::Review {
+            state: state.clone(),
+            experimentation: config.experimentation.clone(),
+        }));
     }
     if let Some(hook_registry) = state.hook_registry.clone() {
         agent_builder = agent_builder.hook_registry(hook_registry);

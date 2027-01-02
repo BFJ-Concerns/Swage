@@ -419,7 +419,15 @@ pub trait ChannelLinkStore: Send + Sync {
         audit: NewAuditEvent,
     ) -> Result<Option<ChannelLink>, StorageError>;
 
+    /// Redirecting a chat starts a new link, even within the same topic.
     async fn upsert_channel_link(&self, link: NewChannelLink) -> Result<ChannelLink, StorageError>;
+    /// Fill an empty conversation on the same link. Return false if another
+    /// message or a change to the link got there first.
+    async fn bind_channel_session(
+        &self,
+        link: &ChannelLink,
+        session_id: Uuid,
+    ) -> Result<bool, StorageError>;
     async fn get_channel_link(
         &self,
         integration: &str,
@@ -453,6 +461,8 @@ pub struct DiscardedChatInput {
     pub session_id: Uuid,
     pub targets: Vec<serde_json::Value>,
     pub message_ids: Vec<Uuid>,
+    /// What the turn it was waiting for would have gone on with.
+    pub turn_options: Option<crate::QueuedTurnOptions>,
 }
 
 /// A settled turn still owing its chats an answer.
@@ -479,6 +489,9 @@ pub struct ChatDelivery {
     /// Present when this delivery carries resumed schedule output, so mid-send
     /// or across-restart destination withdrawals are respected.
     pub schedule_id: Option<Uuid>,
+    /// Where the reply depends on a question's links, at least one must
+    /// still authorise this address when the copy leaves.
+    pub required_links: Vec<crate::agent_questions::QuestionLink>,
     /// A stored address that can no longer be read must not prevent
     /// startup or silence the other destinations.
     pub target: Option<swage_protocol::client::delivery::DeliveryTarget>,
@@ -3776,6 +3789,7 @@ pub trait Storage:
     + TurnOpeningStore
     + SkillActivationStore
     + SkillSwitchStore
+    + crate::agent_questions::AgentQuestionStore
     + ApprovalStore
     + AgentMessageStore
     + ScheduleStore
@@ -3819,6 +3833,7 @@ impl<T> Storage for T where
         + TurnOpeningStore
         + SkillActivationStore
         + SkillSwitchStore
+        + crate::agent_questions::AgentQuestionStore
         + ApprovalStore
         + AgentMessageStore
         + ScheduleStore
@@ -3849,6 +3864,27 @@ mod tests {
     /// This struct exists only to verify the trait bounds compile correctly.
     /// It panics if any method is actually called.
     struct StubStorage;
+    #[async_trait]
+    impl crate::agent_questions::AgentQuestionStore for StubStorage {
+        async fn agent_questions(
+            &self,
+            _: crate::agent_questions::Scope,
+        ) -> Result<Vec<crate::agent_questions::Record>, StorageError> {
+            unreachable!()
+        }
+        async fn change_agent_questions(
+            &self,
+            _: crate::agent_questions::Change,
+        ) -> Result<crate::agent_questions::Changed, StorageError> {
+            unreachable!()
+        }
+        async fn removed_question_copies(
+            &self,
+            _: &crate::model::PendingChannelOrigin,
+        ) -> Result<Vec<crate::agent_questions::RemovedCopy>, StorageError> {
+            unreachable!()
+        }
+    }
 
     #[async_trait]
     impl TopicStore for StubStorage {
@@ -4073,6 +4109,13 @@ mod tests {
             &self,
             _: NewChannelLink,
         ) -> Result<ChannelLink, StorageError> {
+            unimplemented!()
+        }
+        async fn bind_channel_session(
+            &self,
+            _: &ChannelLink,
+            _: Uuid,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn get_channel_link(

@@ -12,6 +12,7 @@ pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod context_transfer;
+pub mod continuation;
 pub mod delegation;
 pub mod error;
 pub mod event;

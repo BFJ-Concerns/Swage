@@ -29,6 +29,7 @@ use crate::approval::{
 };
 use crate::config::AgentConfig;
 use crate::context::{AgentToolContext, TurnExecutionContext};
+use crate::continuation::{Continuations, ReplyText};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, ProviderRoundOutcome, SchemaValidationError};
 use crate::extraction::{extract_json_values, mask_reply_secrets};
@@ -732,6 +733,7 @@ mod approval_tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -1428,6 +1430,7 @@ mod approval_tests {
                 approval_registrar: None,
                 request_judge: None,
                 request_inputs: Vec::new(),
+                continuation: None,
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
@@ -1802,6 +1805,7 @@ mod compaction_caller_tests {
             approval_registrar: None,
             request_judge: None,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
@@ -2257,6 +2261,7 @@ pub struct Agent {
     pub(crate) request_judge: Option<crate::judge::SharedRequestJudge>,
 
     pub(crate) request_inputs: Vec<Arc<dyn crate::request_input::RequestInputs>>,
+    pub(crate) continuation: Option<Arc<dyn crate::continuation::ContinueTurn>>,
 
     /// The steps around each model call of the turn (crate::model_call):
     /// those before it settle the messages a round sends, those after it
@@ -2548,9 +2553,9 @@ impl Agent {
         let mut round = 0usize;
         let mut incomplete_reason;
         let mut provider_explanation;
-        // The closing-account request is made at most once per turn.
-        let mut closing_account_requested = false;
-        let mut closing_notice = None;
+        let mut continuations = Continuations::new(self);
+        let mut next_text = ReplyText::Stream;
+        let mut closing_notice: Option<String> = None;
 
         'outer: loop {
             // Check cancellation eagerly before starting each round. This
@@ -2576,10 +2581,12 @@ impl Agent {
                     &mut totals,
                     &mut cached_input,
                     Some(&mut calls),
+                    next_text,
                     &mut round,
                     &mut conversation,
                 )
                 .await?;
+            next_text = round_outcome.next_text;
             incomplete_reason = round_outcome.incomplete_reason;
             provider_explanation = round_outcome.provider_explanation;
             let round_text = round_outcome.text;
@@ -2588,41 +2595,59 @@ impl Agent {
             let round_native_reasoning = round_outcome.native_reasoning;
             accumulated.push_str(&round_text);
 
-            // An output limit settles partial work; otherwise no tool calls
-            // means a final response — unless that response is empty after
-            // tool rounds, which is answered once with the closing request
-            // (`closing_account`), so the reply never ends on an interim
-            // narration of work that may not have happened.
             if incomplete_reason.is_some() {
                 break 'outer;
             }
             if round_tool_calls.is_empty() {
-                if crate::closing_account::closing_account_due(
-                    &round_text,
-                    round,
-                    closing_account_requested,
-                ) {
-                    closing_account_requested = true;
-                    // The platform's request, not the person's.
-                    llm_request.messages.push(
-                        ChatMessage::new(Role::User, self.config.closing_account_request.clone())
-                            .with_delivered(true),
-                    );
-                    continue 'outer;
+                if next_text != ReplyText::Stream {
+                    if let Some(notice) = &closing_notice {
+                        accumulated.push_str(notice);
+                    }
+                    break 'outer;
                 }
-                if closing_account_requested && round_text.trim().is_empty() {
-                    let notice = crate::closing_account::ENDED_WITHOUT_ACCOUNT;
-                    let content = if accumulated.trim().is_empty() {
-                        notice.to_owned()
-                    } else {
-                        format!("\n\n{notice}")
-                    };
-                    accumulated.push_str(&content);
-                    closing_notice = Some(content);
+                let decide =
+                    continuations.after_reply(&execution, round, &round_text, &accumulated);
+                match crate::compaction::while_active(Some(&cancel_token), decide).await {
+                    None => {
+                        return Err(self
+                            .settle_stopped_turn(
+                                thread_id,
+                                turn.id,
+                                &accumulated,
+                                &mut reply_events,
+                            )
+                            .await);
+                    }
+                    Some(Err(error)) => {
+                        self.fail_reply(&execution, &accumulated, &mut reply_events, &error)
+                            .await;
+                        return Err(error);
+                    }
+                    Some(Ok(Some(next))) => {
+                        next_text = next.text;
+                        // Kept for an ending that what follows leaves standing.
+                        closing_notice = continuations
+                            .closing_notice(&round_text, &accumulated)
+                            .filter(|_| next_text != ReplyText::Stream);
+                        next.append_to(
+                            &mut llm_request.messages,
+                            round_text,
+                            round_native_reasoning,
+                            self.config.reasoning_replay,
+                        );
+                        continue 'outer;
+                    }
+                    Some(Ok(None)) => {
+                        closing_notice = continuations.closing_notice(&round_text, &accumulated);
+                        if let Some(notice) = &closing_notice {
+                            accumulated.push_str(notice);
+                        }
+                        break 'outer;
+                    }
                 }
-                break 'outer;
             }
 
+            continuations.after_tool_round(&self.config);
             let round_id = round_outcome.results.iter().find_map(|call| call.record_id);
             let mut round_result_images = Vec::new();
             let mut tool_results = Vec::with_capacity(round_tool_calls.len());
@@ -2796,6 +2821,7 @@ impl Agent {
                         &mut totals,
                         &mut cached_input,
                         None,
+                        ReplyText::Stream,
                         &mut round,
                         &mut conversation,
                     )
@@ -2968,6 +2994,7 @@ impl Agent {
         totals: &mut TurnUsage,
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         mut turn_calls: Option<&mut round_calls::TurnCalls>,
+        mut policy: ReplyText,
         round_number: &mut usize,
         conversation: &mut crate::compaction::Conversation,
     ) -> Result<StreamRoundOutcome, AgentError> {
@@ -2985,8 +3012,13 @@ impl Agent {
                         for arrival in &arrivals {
                             conversation.pin(arrival.message().id());
                         }
-                        crate::request_input::append(&mut request.messages, &arrivals);
+                        if crate::request_input::append(&mut request.messages, &arrivals) {
+                            policy = ReplyText::Stream;
+                        }
                         batches.push((inputs, arrivals));
+                    }
+                    if policy == ReplyText::Stream {
+                        Continuations::new(self).work_goes_on(execution).await?;
                     }
                     if let Some(steps) = &self.model_call_steps {
                         request.messages = steps
@@ -3034,6 +3066,12 @@ impl Agent {
                         )
                         .await);
                 }
+                // The turn's ending stands, whatever becomes of a request that
+                // could only add to it.
+                Some(Err(error)) if policy != ReplyText::Stream => {
+                    tracing::warn!(turn_id = %execution.turn_id, %error, "a request after the reply was not made");
+                    return Ok(StreamRoundOutcome::without_reply(policy));
+                }
                 Some(Err(error)) => {
                     self.fail_reply(execution, accumulated_prefix, reply_events, &error)
                         .await;
@@ -3052,6 +3090,7 @@ impl Agent {
                     totals,
                     cached_input,
                     turn_calls.as_deref_mut(),
+                    policy,
                     round,
                 )
                 .await;
@@ -3085,6 +3124,7 @@ impl Agent {
         totals: &mut TurnUsage,
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
         turn_calls: Option<&mut round_calls::TurnCalls>,
+        mut policy: ReplyText,
         round: usize,
     ) -> Result<StreamRoundOutcome, AgentError> {
         use futures::StreamExt;
@@ -3097,10 +3137,13 @@ impl Agent {
             request: request_snapshot,
         });
 
+        // The turn's ending already stands, so the model may have nothing to
+        // add, and a request that fails takes nothing away.
+        let mut reserved = policy != ReplyText::Stream;
         // A Stop withdraws the round's calls before it cancels the turn, so
         // no request a wrapper is still deciding on leaves after it.
         let mut stream = swage_provider::withdrawal::withdrawn_with(withdrawal, || {
-            self.provider.stream(request.clone())
+            swage_provider::silence::taken_where(reserved, || self.provider.stream(request.clone()))
         });
         // Once the round's calls are withdrawn, nothing more is read from
         // them: the turn's cancellation follows, and settles the round.
@@ -3113,7 +3156,9 @@ impl Agent {
             .model_call_steps
             .as_ref()
             .filter(|steps| steps.serves_after());
-        let mut held = steps_after.map(|_| String::new());
+        // A reserved reply also waits for a call that takes the work up.
+        // Until then partial and cancelled turns keep only the prior reply.
+        let mut held = (steps_after.is_some() || reserved).then(String::new);
         // The reply text the stream says it is holding back, which a Stop
         // keeps as the end of the partial reply.
         let mut held_by_stream = swage_core::ReportedHeldText::default();
@@ -3139,6 +3184,20 @@ impl Agent {
                 .and_then(|d| d.registry().call_route());
             let mut awaiting_target = std::collections::HashSet::new();
             let mut saw_tool_calls = false;
+            // Why a request the turn could do without brought no reply.
+            let mut lost = None;
+            // Shows what was held once `call` takes the work up, as the reply
+            // is the turn's from there on, whatever then ends it.
+            macro_rules! take_up {
+                ($call:expr) => {
+                    if reserved && !policy.stands_after(&self.tool_of($call)) {
+                        reserved = false;
+                        policy = ReplyText::Stream;
+                        text = held.take().unwrap_or_default();
+                        reply_events.show(&text);
+                    }
+                };
+            }
             let mut native_reasoning = Vec::new();
             let mut incomplete_reason = None;
             // The provider's own account of why it stopped, as its response witness reports it.
@@ -3276,13 +3335,14 @@ impl Agent {
                     chunk = stream.next(), if !withdrawn => {
                         // A failed, refused or anomalous reply starts nothing
                         // more; already-started calls finish and stay kept.
-                        let started_before_failure = if matches!(&chunk, Some(
+                        let ends_without_reply = matches!(&chunk, Some(
                             StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
                             | StreamChunk::ProviderClientUnavailable { .. }
                             | StreamChunk::ProviderRedirected { .. } | StreamChunk::ProviderCallStopped { .. }
                             | StreamChunk::ProviderAnomaly { .. }
                             | StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }
-                        )) {
+                        ));
+                        let started_before_failure = if ends_without_reply {
                             match calls.wait_started().await {
                                 Ok(count) => count,
                                 Err(error) => {
@@ -3296,6 +3356,13 @@ impl Agent {
                         if let Some(chunk) = &chunk {
                             held_by_stream.follow(chunk);
                         }
+                        let chunk = match chunk {
+                            Some(chunk) if ends_without_reply && reserved => {
+                                lost = Some(why_no_reply(chunk));
+                                None
+                            }
+                            chunk => chunk,
+                        };
                         match chunk {
                             Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                                 flush_reasoning(&mut pending_reasoning);
@@ -3630,11 +3697,18 @@ impl Agent {
                                 if collect_tool_calls {
                                     saw_tool_calls = true;
                                 }
-                                calls.receive(None, Vec::new(), ToolCall { call_id, name, arguments }, steps_after.is_some());
+                                let call = ToolCall { call_id, name, arguments };
+                                if steps_after.is_none() {
+                                    take_up!(&call);
+                                }
+                                calls.receive(None, Vec::new(), call, steps_after.is_some());
                             }
                             Some(StreamChunk::ToolUseAt { index, earlier, call }) => {
                                 if collect_tool_calls {
                                     saw_tool_calls = true;
+                                }
+                                if steps_after.is_none() {
+                                    take_up!(&call);
                                 }
                                 calls.receive(Some(index), earlier, call, steps_after.is_some());
                             }
@@ -3668,7 +3742,7 @@ impl Agent {
             // The round is settled as the provider answered it. The steps after
             // the model call now settle the reply the turn goes on with, and the
             // person is shown the text they return.
-            if let (Some(steps), Some(held)) = (steps_after, held) {
+            let direct_calls = if let Some(steps) = steps_after {
                 let mut held_calls = calls.take_for_steps().await;
                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                     turn_id: execution.turn_id,
@@ -3685,7 +3759,7 @@ impl Agent {
                     ReplyCalls::Closed
                 };
                 let reply = ModelReply {
-                    text: held,
+                    text: held.take().expect("text held for steps"),
                     tool_calls: held_calls,
                     finish_reason,
                 };
@@ -3725,38 +3799,37 @@ impl Agent {
                 }
                 self.check_required_step(execution, accumulated_prefix, reply_events)
                     .await?;
-                text = reply.text;
                 let settled_calls = reply.tool_calls;
-                reply_events.show(&text);
-                // Keep the round's text and reasoning before calls can be interrupted.
-                if !passages.is_empty() || !native_reasoning.is_empty() || !settled_calls.is_empty()
-                {
-                    self.record_round_reply(
-                        execution.turn_id,
-                        round,
-                        &text,
-                        reply_events,
-                        std::mem::take(&mut passages),
-                        native_reasoning.clone(),
-                    )
-                    .await?;
+                if reserved {
+                    held = Some(reply.text);
+                    for call in &settled_calls {
+                        take_up!(call);
+                    }
+                } else {
+                    text = reply.text;
+                    reply_events.show(&text);
                 }
-                calls.start_direct(settled_calls);
+                saw_tool_calls = !settled_calls.is_empty();
+                Some(settled_calls)
             } else {
-                // Keep the completed round's text and reasoning before waiting
-                // for calls to settle, so an interruption preserves the round on
-                // reload and in the next model request.
-                if !passages.is_empty() || !native_reasoning.is_empty() || saw_tool_calls {
-                    self.record_round_reply(
-                        execution.turn_id,
-                        round,
-                        &text,
-                        reply_events,
-                        std::mem::take(&mut passages),
-                        native_reasoning.clone(),
-                    )
-                    .await?;
-                }
+                None
+            };
+            // Record before waiting for calls so an interruption preserves
+            // the round. Reserved text still depends on which calls run.
+            if !reserved && (!passages.is_empty() || !native_reasoning.is_empty() || saw_tool_calls)
+            {
+                self.record_round_reply(
+                    execution.turn_id,
+                    round,
+                    &text,
+                    reply_events,
+                    std::mem::take(&mut passages),
+                    native_reasoning.clone(),
+                )
+                .await?;
+            }
+            if let Some(calls_from_steps) = direct_calls {
+                calls.start_direct(calls_from_steps);
             }
             // `runner.stop` is a child of `cancel_token`, so a Stop cancels every
             // running call directly and `finish_round` returns its failure with
@@ -3793,13 +3866,35 @@ impl Agent {
                     return Err(err);
                 }
             };
+            if let Some(reserved_text) = held {
+                if reserved {
+                    incomplete_reason = None;
+                } else {
+                    text = reserved_text;
+                    reply_events.show(&text);
+                }
+                if !passages.is_empty() || !native_reasoning.is_empty() || !tool_calls.is_empty() {
+                    self.record_round_reply(
+                        execution.turn_id,
+                        round,
+                        &text,
+                        reply_events,
+                        passages,
+                        native_reasoning.clone(),
+                    )
+                    .await?;
+                }
+            }
             if steps_after.is_none() {
                 let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                     turn_id: execution.turn_id,
                     round,
                     at: chrono::Utc::now(),
-                    outcome: ProviderRoundOutcome::Responded {
-                        tool_calls: tool_calls.len() as u32,
+                    outcome: match lost {
+                        Some(message) => ProviderRoundOutcome::Failed { message },
+                        None => ProviderRoundOutcome::Responded {
+                            tool_calls: tool_calls.len() as u32,
+                        },
                     },
                 });
             }
@@ -3810,6 +3905,7 @@ impl Agent {
                 incomplete_reason,
                 provider_explanation,
                 text,
+                next_text: policy,
                 tool_calls,
                 results,
                 native_reasoning,
@@ -4052,11 +4148,40 @@ fn withdrawn_usage_can_only_be_restored_by_the_same_attempt() {
     }
 }
 
+/// What the record says of a request whose failure the turn stands without.
+fn why_no_reply(chunk: StreamChunk) -> String {
+    match chunk {
+        StreamChunk::ProviderFailure(error) => error.to_string(),
+        StreamChunk::ProviderCallStopped { message, .. }
+        | StreamChunk::Error { message }
+        | StreamChunk::ProviderClientUnavailable { message }
+        | StreamChunk::ProviderRedirected { message }
+        | StreamChunk::ProviderAnomaly { message } => message,
+        _ => "The model refused this request.".to_owned(),
+    }
+}
+
+impl StreamRoundOutcome {
+    /// A round that the turn goes on from as it stood.
+    fn without_reply(next_text: ReplyText) -> Self {
+        Self {
+            incomplete_reason: None,
+            provider_explanation: None,
+            text: String::new(),
+            next_text,
+            tool_calls: Vec::new(),
+            results: Vec::new(),
+            native_reasoning: Vec::new(),
+        }
+    }
+}
+
 struct StreamRoundOutcome {
     incomplete_reason: Option<String>,
     /// What the provider said of a filtered reply, for the account the person reads.
     provider_explanation: Option<String>,
     text: String,
+    next_text: ReplyText,
     tool_calls: Vec<ToolCall>,
     results: Vec<tool_call::SettledCall>,
     /// The round's reasoning in its provider's own form, sent back with the
@@ -7195,6 +7320,7 @@ mod judge_seam_tests {
             approval_registrar: None,
             request_judge: judge,
             request_inputs: Vec::new(),
+            continuation: None,
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,

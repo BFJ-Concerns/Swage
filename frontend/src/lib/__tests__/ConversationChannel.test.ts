@@ -8,7 +8,7 @@ import { flushSync, mount, unmount, type ComponentProps } from "svelte";
 import { fromStore, get, writable } from "svelte/store";
 
 import ConversationChannel from "../components/ConversationChannel.svelte";
-import { listRememberedAnswers } from "../protocol/client";
+import { listAgentQuestions, listRememberedAnswers } from "../protocol/client";
 import type { PermissionPreset } from "../protocol/PermissionPreset";
 import { conversationPath, modelCallsPath } from "../router";
 import type { ConnectionStore } from "../stores/connection";
@@ -36,6 +36,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   listReplyControls: async () => ({ controls: [] }),
   listRememberedAnswers: vi.fn(async () => ({ answers: [] })),
   hostSandbox: async () => ({ sandbox_enabled: true, allow_degraded_execution: false }),
+  listAgentQuestions: vi.fn(async () => ({ questions: [] })),
   listLoginRequests: async () => ({ requests: [] }),
   openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
 }));
@@ -587,6 +588,36 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector('[role="dialog"][aria-label="Your answer is needed"]')?.textContent)
       .toContain("Plugin reply-notes asks to run tool: file_write");
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
+  });
+});
+
+describe("ConversationChannel questions from the agent", () => {
+  it("leaves the person typing their answer where they are when the conversation is read again", async () => {
+    vi.mocked(listAgentQuestions).mockResolvedValue({ questions: [{
+      id: "readers", agent_id: "gateway", session_id: "session-1", thread_id: "root-1",
+      turn_id: "turn-1", asked_at: "2026-12-12T10:00:00Z", revision: 1, waiting: false,
+      drafting: false, timed_out: false, progress: { status: "open" },
+      wording: { question: "Who will read it?", multiple: false, suggestions: [] },
+    }] });
+    const reading = () => makeConversationDetail({ id: "session-1", root_thread_id: "root-1" });
+    const detail = writable(reading());
+    const current = fromStore(detail);
+    const store = Object.defineProperty(makeConversationStore([], null), "activeConversation", {
+      get: () => current.current,
+    });
+    const component = mountChannel(store);
+    try {
+      const answer = () => document.querySelector<HTMLTextAreaElement>("[aria-label='Your own answer']");
+      await vi.waitFor(() => expect(answer()).not.toBeNull());
+      const typedIn = answer();
+      typedIn!.focus();
+      flushSync(() => detail.set(reading()));
+      expect(answer()).toBe(typedIn);
+      expect(document.activeElement).toBe(typedIn);
+    } finally {
+      await unmount(component);
+      vi.mocked(listAgentQuestions).mockResolvedValue({ questions: [] });
+    }
   });
 });
 
