@@ -618,14 +618,15 @@ impl Review {
                 .filter(|notice| notice.answer.is_none() && !notice.waiting)
             {
                 let seen = row.wording_at(notice.revision).unwrap_or(&row.view.wording);
-                told.push(words::time_limit_message(&id_of(row), seen));
+                told.push((id_of(row), seen));
                 let (id, notice) = (row.view.id, notice.id);
                 let change = Change::Queued { id, notice };
                 let _recorded = self.state.storage.change_agent_questions(change).await?;
             }
         }
-        Ok((!told.is_empty()).then(|| Continuation {
-            prompt: told.join("\n\n"),
+        let unanswered: Vec<_> = told.iter().map(|(id, seen)| (id.as_str(), *seen)).collect();
+        Ok((!unanswered.is_empty()).then(|| Continuation {
+            prompt: words::time_limit_after_reply(&unanswered),
             text: ReplyText::Stream,
         }))
     }

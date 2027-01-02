@@ -1076,8 +1076,8 @@ async fn a_saved_answer_reaches_the_agent_after_a_store_failure_or_the_page_clos
 }
 
 /// The person's time limit passes while the agent is at work on something
-/// else. It hears of that as it comes to its end, unless an answer came after
-/// all, and no other turn starts to say so.
+/// else. As it comes to its end it hears once of each question that has no
+/// answer by then, and no other turn starts to say so.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_at_work_accounts_for_a_time_limit_before_it_finishes() {
     for late_answer in [false, true] {
@@ -1094,7 +1094,7 @@ async fn an_agent_at_work_accounts_for_a_time_limit_before_it_finishes() {
         let ownership = gateway.state.turn_ownership.session(gateway.session_id);
         let claim = ownership.claim().await.unwrap();
         let owner = claim.start(run.turn_id, Default::default());
-        let asked = ask(&gateway, &run, vec![question(true)]).await;
+        let asked = ask(&gateway, &run, vec![question(true), question(true)]).await;
         time_passes(&gateway).await;
         crate::service::announce_session_updated(&gateway.state.broadcast, run.session_id);
         let id = asked[0].view.id;
@@ -1125,12 +1125,12 @@ async fn an_agent_at_work_accounts_for_a_time_limit_before_it_finishes() {
             closing_account_due: false,
             closing_account_requested: true,
         };
-        let told = review.after_reply(reply()).await.unwrap();
-        assert_eq!(told.is_some(), !late_answer);
-        if let Some(told) = told {
-            assert!(told.prompt.contains("Is Bath close enough?"));
-            assert!(told.text == ReplyText::Stream);
+        let told = review.after_reply(reply()).await.unwrap().unwrap();
+        for (question, answered) in asked.iter().zip([late_answer, false]) {
+            let named = format!("{}:", super::id_of(question));
+            assert_eq!(told.prompt.contains(&named), !answered);
         }
+        assert!(told.text == ReplyText::Stream);
         assert!(review.after_reply(reply()).await.unwrap().is_none());
         gateway
             .storage

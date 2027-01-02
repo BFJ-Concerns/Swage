@@ -140,7 +140,8 @@ fn refused(why: Refused, named: &[Option<String>]) -> ToolError {
         EditFault::Unknown => Refusal::UnknownId(id),
         EditFault::Answered => Refusal::AlreadyAnswered(id),
         EditFault::Withdrawn => Refusal::AlreadyWithdrawn(id),
-        EditFault::Closed | EditFault::RanOut => Refusal::Closed(id),
+        EditFault::Closed => Refusal::Closed(id),
+        EditFault::RanOut => Refusal::RanOut(id),
         EditFault::CannotWaitAgain => Refusal::CannotWaitAgain(id),
     };
     invalid(words::refusal(&refusal))
