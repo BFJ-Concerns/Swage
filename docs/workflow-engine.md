@@ -356,7 +356,7 @@ resume. Repeated `close()` calls with the same worker object are harmless.
 ### Team discussions
 
 A board belongs to one run. Its page shows the discussions, who follows
-each one, and which posts reached the person's inbox or a worker's turn.
+each one, and which posts reached the person's inbox or a worker.
 Opening a discussion subscribes its author. A reply or a visit leaves
 subscriptions alone. Following starts with the next post, and leaving
 stops future updates. A post already waiting still goes to its recipient.
@@ -387,13 +387,19 @@ replies are treated as though they might:
   journal, a worker's own entry and the partial results of a run that never
   returned, which `workflow_run` can itself return.
 - **A worker on the other side** still gets the reply while the run goes on,
-  as long as the worker that gave it had exchanged private messages with
-  nobody else by then. Once a worker has written in private with two other
+  as long as the worker that gave it had sent private messages to nobody
+  else, and been sent none by anybody else, by then. A message counts as soon
+  as it is sent, read or not. Once a worker has exchanged them with two other
   members, no agent but the worker itself reads its later replies. When the
   run ends, all these replies are withheld from every agent.
 - **The person** sees on the run's page that a reply may repeat messages they
   were not part of, and can open it. In the run's JSON, `private_exchange` is
   `reply_may_repeat`.
+
+If Swage can't read whom the workers of an ended run wrote to, it holds back
+all the replies it recovered in the same way, and says that it couldn't check
+instead of saying that there were private messages. `private_exchange` is then
+`reply_unchecked` for the person and `reply_withheld_unchecked` for an agent.
 
 Replies the worker gave before its first private message stay as they were.
 An event is not held back: a worker that repeats a private message in one it
@@ -406,9 +412,33 @@ entry of `workers` names a held worker by `worker_id` (its `workerId` from
 script already have the addresses `operator` and `script`. A second job can
 use the same addresses without sharing a single discussion.
 
-`addressed_turns` says what happens when a post is sent by name to a worker
-that has no turn under way. With `next_turn`, the default, it waits for
-whatever turn the script gives that worker next. With `when_idle`, the run is
+A post reaches a worker at work with the next request its model makes in the
+same turn, so a correction or an answer can still change what it is doing.
+Neither the sender nor the worker has to stop for it. The worker's transcript
+shows who sent the post and where it arrived among the worker's calls. A post
+the worker has already read for itself is not announced again.
+
+The board shows whether the model received the full post, or only a notice,
+an excerpt or words that a plugin had changed. The worker's transcript shows
+what it was given, never the original in place of changed words. What the model says or does in answer to the request carrying
+it confirms delivery: words that the turn keeps, or a call, even one you
+then stop. Until then the post is waiting, though the worker may already
+have it. If the turn ends first, the worker is sent the post again, so it
+can arrive twice but is not lost. Unless the provider had refused every
+request with the post in it, the worker is then told that it may have had
+the post before, and the board shows the sender the same. The board keeps the outcome of that
+turn even after its conversation is gone. A refusal, failure or cut-off reply
+may mean you need to ask someone else.
+
+Some installed programs only take posts when a turn starts. If there is
+no further request that can take a post, it waits for a later turn. If a
+program or plugin took a post but cannot show that the model received it,
+the board says delivery is unconfirmed. Swage does not automatically send
+it again. Check for an answer before following up.
+
+`addressed_turns` says what happens then to a post sent to a worker by name.
+With `next_turn`, the default, it waits for whatever turn the script gives that
+worker next. With `when_idle`, the run is
 posted a `board.worker_due` event whose payload has the worker's `worker_id`,
 and a parked run wakes for it. The script still gives the turn, under its
 usual limits:
@@ -430,7 +460,9 @@ messages to be kept out of it. A worker needs
 `workflow_board_post`, and a model that can call tools, to answer. A question
 to one without them is still sent and stays open. The page and the tools tell
 whoever asks that no answer can come, going by the worker's settings at that
-moment.
+moment, including the model catalogue its conversation inherited. The tools
+also give the reason: the worker has no way to post, it has closed, or the
+run has ended.
 
 One event covers all that waits for a worker. If a turn the script had
 already planned carries those posts first, the event is withdrawn. If a turn ends without
@@ -451,8 +483,8 @@ A member worker can read discussions and its own messages through
 permission to act for the person. Changes in their place need their
 approval each time. The post records who made it.
 
-Posts reach a worker as a turn begins. Following a discussion never wakes a
-parked run, and no post answers a decision. The run keeps its board for reading when work ends.
+Following a discussion never wakes a parked run, and no post answers a decision.
+The run keeps its board for reading when work ends.
 
 ### Structured output extraction
 

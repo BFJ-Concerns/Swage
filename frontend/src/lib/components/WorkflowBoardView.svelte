@@ -12,7 +12,7 @@
   import { formatRunTime } from "../run-times";
   import { boardDraft, confirmBoardDraft, writeBoardDraft, type BoardDraft } from "../stores/board-drafts";
   import {
-    deliveryStatus, didNotArrive, discussionId, findMembers, mentionAt, namedMembers, readBoard, reasonLabel,
+    didNotArrive, discussionId, findMembers, mentionAt, namedMembers, readBoard, reasonLabel,
     type Discussion,
   } from "../workflow-board";
   import { describeAnswerer, runTakesAnswers } from "../workflow-decisions";
@@ -272,9 +272,26 @@
   }
 
   // Swage gives nobody a turn for a message. Say what it does do.
-  const arrival = $derived(view?.addressedTurns === "when_idle"
-    ? "The workflow is told once they’re free, and decides whether to give them a turn for it."
-    : "They get it when the workflow next gives them a turn.");
+  function arrival(members: string[]) {
+    const whenIdle = view?.addressedTurns === "when_idle";
+    const turns = members.map(id => view?.atWork(id));
+    const working = turns.filter(turn => turn === "takes_posts").length;
+    if (!working && turns.some(turn => turn === "takes_none")) {
+      return members.length === 1
+        ? "They’re working and may not see it until a later turn. The workflow decides when that is."
+        : "Anyone working may not see it until a later turn. The workflow decides when that is.";
+    }
+    if (!working) {
+      return whenIdle
+        ? "The workflow is told once they’re free, and decides whether to give them a turn for it."
+        : "They get it when the workflow next gives them a turn.";
+    }
+    return (working === members.length
+      ? "They’re working, so they get it with their next step."
+      : "Anyone working gets it with their next step.") + (whenIdle
+      ? " If there isn’t one, the workflow is told once they’re free, and decides whether to give them a turn for it."
+      : " If there isn’t one, they get it when the workflow next gives them a turn.");
+  }
 
   // They can still be asked: the question arrives, and only the answer can't.
   const unanswerable = $derived(
@@ -285,8 +302,10 @@
 
   function outcome(receipt: BoardReceipt) {
     const recipients = receipt.goes_to.length ? ` Recipients · ${receipt.goes_to.join(", ")}.` : "";
-    const waits = receipt.deliveries.some(item => item.reason !== "following" && item.delivery.kind === "waiting");
-    return (receipt.already_sent ? "Already posted." : "Posted.") + recipients + (waits ? ` ${arrival}` : "");
+    const waiting = receipt.deliveries
+      .filter(item => item.reason !== "following" && item.delivery.kind === "waiting")
+      .map(item => item.member_id);
+    return (receipt.already_sent ? "Already posted." : "Posted.") + recipients + (waiting.length ? ` ${arrival(waiting)}` : "");
   }
 
   async function send() {
@@ -509,7 +528,7 @@
     {@const reply = record.answer_post_id ? view?.posts.get(record.answer_post_id) : undefined}
     {#if !asked || record.reason === "question"}
       <p class="meta" class:missed={didNotArrive(record)}>
-        {view?.name(record.member_id)}{asked ? "" : reasonLabel(post, record)} · {deliveryStatus(record, view?.cannotPost(record.member_id))}
+        {view?.name(record.member_id)}{asked ? "" : reasonLabel(post, record)} · {view?.status(record)}
         {#if reply}<a href={postLink(reply)}>Answer #{reply.seq}</a>{/if}
       </p>
     {/if}
@@ -595,7 +614,7 @@
           I need an answer
         </label>
         {@render audience(partner.address)}
-        <p class="meta">{arrival}</p>
+        <p class="meta">{arrival([partner.id])}</p>
       {:else if view && (view.recipients.length || addressed.length)}
         <div class="shortcuts">
           {#if view.recipients.length}<button type="button" class="btn" aria-expanded={picking} aria-controls={picking ? "board-members" : undefined}
@@ -637,14 +656,14 @@
         {/if}
       {/if}
       {#if !partner && addressed.some(item => reachable(item.member_id))}
-        <p class="meta">{arrival}</p>
+        <p class="meta">{arrival(addressed.map(item => item.member_id).filter(reachable))}</p>
       {/if}
       {#if unanswerable.length}
         <p class="meta" role="status">
           {unanswerable.join(", ")} can read your question but {unanswerable.length > 1 ? "have" : "has"} no way to post an answer.
         </p>
       {/if}
-      {#if !opening && !partner}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts on their next turn.</p>{/if}
+      {#if !opening && !partner}<p class="meta">Replying doesn’t change which discussions you follow. Workers who follow get posts with their next step while they’re working, or else on their next turn.</p>{/if}
       {#if sendError}<p class="missed" role="alert">{sendError}</p>{/if}
       {#if draft?.requestId && posting !== draft.requestId}
         <p class="meta">Retrying won’t post twice. Editing starts a new post.</p>

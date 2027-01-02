@@ -4593,11 +4593,25 @@ pub enum BoardRefusal {
 
 pub type BoardResult<T> = Result<T, BoardRefusal>;
 
-/// The part of one board post that came with a worker's task.
-pub struct BoardPrefix {
+/// How much of one board post Swage put before a worker, and in which turn.
+pub struct BoardCarried {
     pub turn_id: Uuid,
     pub shown_body: String,
     pub whole: bool,
+    /// Whether `shown_body` is other than the post's own words from their
+    /// beginning, since a step before the model changed them.
+    pub changed: bool,
+    /// Whether the original handover lacked proof, even if a later read succeeded.
+    pub unconfirmed: bool,
+    /// Whether it joined the turn once that was under way, as a message of
+    /// its own, or came with the turn's task.
+    pub joined: bool,
+}
+
+/// A post about to go to a worker's model, and how much of its text is in it.
+pub struct BoardOffer {
+    pub offer: crate::request_input::InputOffer,
+    pub shown_body: String,
 }
 
 /// What settles what one worker on a board may call at its next turn.
@@ -4606,6 +4620,8 @@ pub struct BoardWorkerSettings {
     pub worker_id: Uuid,
     /// What the worker was opened with, as the opening recorded it.
     pub creation: serde_json::Value,
+    /// Who selected the pinned model determines which catalogue owns it.
+    pub model_choice: Option<String>,
     /// The session its next turn continues, once one of its turns has ended.
     pub session_id: Option<Uuid>,
 }

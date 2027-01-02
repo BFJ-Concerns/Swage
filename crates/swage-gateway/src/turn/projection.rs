@@ -287,6 +287,7 @@ pub(super) async fn project_agent_events<T>(
     };
 
     let mut joined = None;
+    let mut waiting_on_call = false;
     let mut live = LiveTurn::new(ws_tx.clone(), state.storage.clone(), model_name);
     loop {
         let event = tokio::select! {
@@ -317,6 +318,27 @@ pub(super) async fn project_agent_events<T>(
                 | AgentEvent::ApprovalConfirmed { .. }
                 | AgentEvent::ApprovalExpired { .. }
         );
+        // The board shows the receiving turn's state. Tell the run before
+        // LiveTurn consumes the wait events, even if no request follows.
+        match &event {
+            AgentEvent::ApprovalRequired { .. } | AgentEvent::DelegationStarted { .. } => {
+                waiting_on_call = true;
+                notify_workflow();
+            }
+            AgentEvent::ApprovalConfirmed { .. } | AgentEvent::DelegationCompleted { .. } => {
+                waiting_on_call = false;
+                notify_workflow();
+            }
+            // Expiry may be announced before the turn resumes. A question
+            // left with the session or a detached helper may have no
+            // separate resume event at all. Recheck when the call settles.
+            AgentEvent::ApprovalExpired { .. } => notify_workflow(),
+            AgentEvent::ToolEnd { .. } if waiting_on_call => {
+                waiting_on_call = false;
+                notify_workflow();
+            }
+            _ => {}
+        }
         // Followers must see the original pieces through their own
         // record masker. The page may already have emitted half a JSON
         // document before it recognises a number that needs quoting.
@@ -488,6 +510,7 @@ pub(super) async fn project_agent_events<T>(
                     &mut announced,
                 )
                 .await;
+                notify_workflow();
             }
             AgentEvent::ProviderRoundSettled {
                 turn_id: round_turn_id,

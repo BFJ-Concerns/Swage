@@ -32,6 +32,7 @@
 //! The program can meanwhile be doing something itself.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -234,8 +235,8 @@ impl HostedTurn {
     }
 
     /// The same sources the agent loop consults before each model request.
-    pub fn request_inputs(&self) -> impl Iterator<Item = &dyn crate::request_input::RequestInputs> {
-        self.agent.request_inputs.iter().map(AsRef::as_ref)
+    pub fn request_inputs(&self) -> &[Arc<dyn crate::request_input::RequestInputs>] {
+        &self.agent.request_inputs
     }
 
     pub fn context(&self) -> &[ChatMessage] {

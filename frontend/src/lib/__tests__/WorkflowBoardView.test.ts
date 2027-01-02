@@ -54,7 +54,7 @@ const team: WorkflowBoard = {
     },
   ],
   deliveries: [
-    { run_id: "run", post_id: "proof", member_id: "press", reason: "question", delivery: { kind: "sent", turn_id: "t1", notice_only: false }, answer_post_id: "yes" },
+    { run_id: "run", post_id: "proof", member_id: "press", reason: "question", delivery: { kind: "sent", turn_state: "completed", turn_id: "t1", notice_only: false }, answer_post_id: "yes" },
     { run_id: "run", post_id: "proof", member_id: "copy", reason: "question", delivery: { kind: "waiting" } },
     { run_id: "run", post_id: "yes", member_id: "me", reason: "mention", delivery: { kind: "inbox", at: "2026-12-30T00:01:00Z" } },
     { run_id: "run", post_id: "aside", member_id: "me", reason: "question", delivery: { kind: "inbox", at: "2026-12-30T00:02:00Z" } },
@@ -297,6 +297,28 @@ it("tells whoever asks a member with no way to post that no answer can come", as
 });
 
 it.each([
+  [{ kind: "sent", turn_id: "t", turn_state: "completed", notice_only: false, joined: true }, "Full post sent"],
+  [{ kind: "unconfirmed", turn_id: "t", turn_state: "completed", via: "adapter" }, "wasn’t confirmed"],
+] as const)("keeps the receipt when a worker closes without answering (%j)", async (delivery, receipt) => {
+  const shown = { ...team, directory: { ...team.directory },
+    deliveries: team.deliveries.map(record => record.member_id === "copy" ? { ...record, delivery } : record) };
+  await visit("asked", shown);
+  const outcome = (address: string) => all("p.meta").find(p => p.textContent?.includes(address))?.textContent;
+  expect(outcome("writer")).toContain("No answer yet");
+  shown.directory.members = team.directory.members.map(member => ({ ...member, available: member.id === "me" }));
+  signal();
+  await vi.waitFor(() => expect(outcome("writer")).toContain("Worker closed without answering"));
+  expect(outcome("writer")).toContain(receipt);
+  expect(outcome("writer")).not.toContain("No answer yet");
+  expect(outcome("printer")).toContain("Answered");
+  expect(outcome("printer")).not.toContain("without answering");
+  shown.ended = true;
+  signal();
+  await vi.waitFor(() => expect(outcome("writer")).toContain("Run ended without an answer"));
+  expect(outcome("printer")).toContain("Answered");
+});
+
+it.each([
   "The note said “ask @printer first”.",
   "It said 'don't wait, ask @printer first'.",
   "He said '2 days left, ask @printer now'.",
@@ -390,4 +412,49 @@ it.each([["press", 1], ["", 0]])("lets a person take back a member who finishes 
   send();
   await vi.waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0].addressed).toEqual([]);
+});
+
+// A post can still change what somebody at work is doing. Once they stop,
+// only the workflow can give them another turn for it.
+it("tells a worker at work from one that waits for another turn, and says which way a post arrived", async () => {
+  const working = (atWork: "takes_posts" | "takes_none" | undefined, copy: WorkflowBoard["deliveries"][number]["delivery"]): WorkflowBoard => ({
+    ...team,
+    directory: {
+      ...team.directory,
+      members: team.directory.members.map(member => member.id === "copy" ? { ...member, at_work: atWork } : member),
+    },
+    deliveries: team.deliveries.map(record => record.member_id === "copy" ? { ...record, delivery: copy } : record),
+  });
+  let served = working("takes_posts", { kind: "waiting" });
+  vi.stubGlobal("fetch", async () => Response.json(served));
+  const status = () => [...document.querySelectorAll("article .meta")]
+    .find(line => line.textContent?.includes("writer"))?.textContent;
+  page = show();
+  await vi.waitFor(() => expect(status()).toContain("Waiting for their next step"));
+  served = working(undefined, { kind: "waiting" });
+  signal();
+  await vi.waitFor(() => expect(status()).toContain("Waiting for the next turn"));
+  expect(status()).not.toMatch(/busy|already/);
+  served = working("takes_none", { kind: "waiting", may_have_arrived: true });
+  signal();
+  await vi.waitFor(() => expect(status()).toContain("busy"));
+  expect(status()).toContain("may already have it");
+  served = working("takes_posts", { kind: "sent", turn_state: "processing", turn_id: "t2", notice_only: false, joined: true });
+  signal();
+  await vi.waitFor(() => expect(status()).toContain("Full post sent while they worked"));
+  served = working(undefined, { kind: "sent", turn_state: "completed", turn_id: "t2", notice_only: true });
+  signal();
+  await vi.waitFor(() => expect(status()).toContain("Partly sent in a turn"));
+});
+
+it.each([
+  [{kind: "sent", turn_id: "t", turn_state: "refused", notice_only: false}, "refused"],
+  [{kind: "sent", turn_id: "t", turn_state: "incomplete", notice_only: true}, "cut short"],
+  [{kind: "sent", turn_id: "t", turn_state: "failed", notice_only: false}, "failed"],
+  [{kind: "sent", turn_id: "t", turn_state: "cancelled", notice_only: false}, "stopped"],
+  [{kind: "unconfirmed", turn_id: "t", turn_state: "interrupted", via: "adapter"}, "interrupted"],
+] as const)("shows how far the recipient got for %j", async (delivery, ending) => {
+  await visit("asked", { ...team, deliveries: team.deliveries.map(record =>
+    record.member_id === "copy" ? { ...record, delivery } : record) });
+  expect(all("p.missed").find(item => item.textContent?.includes("writer"))?.textContent).toContain(ending);
 });

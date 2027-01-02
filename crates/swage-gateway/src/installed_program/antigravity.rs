@@ -127,6 +127,7 @@ async fn run(task: &Task<'_>, link: &ToolLink) -> Result<(), Failure> {
         steer: false,
         pictures: false,
         counted: CallUsage::default(),
+        preceding: 0,
         requests: 0,
         answers: FuturesUnordered::new(),
     };
@@ -168,6 +169,8 @@ struct Work<'a> {
     pictures: bool,
     /// What the program has counted for the prompt so far.
     counted: CallUsage,
+    /// How many results came before the last response it has counted.
+    preceding: usize,
     requests: u64,
     answers: FuturesUnordered<Answer<'a>>,
 }
@@ -390,10 +393,13 @@ impl Work<'_> {
     fn heard(&mut self, update: &Value) {
         let said = || update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
-            "agent_message_chunk" => self.task.hear(Heard::Text {
-                message: update["messageId"].as_str().unwrap_or_default().to_owned(),
-                text: said().to_owned(),
-            }),
+            "agent_message_chunk" => {
+                self.task.results.spoken();
+                self.task.hear(Heard::Text {
+                    message: update["messageId"].as_str().unwrap_or_default().to_owned(),
+                    text: said().to_owned(),
+                });
+            }
             "agent_thought_chunk" => self.task.hear(Heard::Reasoning(said().to_owned())),
             "usage_update" => self.count_calls(&update["_meta"]["antigravity"]["turnUsage"]),
             "config_option_update" => self.note_model(update),
@@ -467,6 +473,7 @@ impl Work<'_> {
         if now == before {
             return;
         }
+        self.preceding = self.task.results.handed_over();
         let since = |now: Option<u32>, before: Option<u32>| {
             now.map(|now| now.saturating_sub(before.unwrap_or_default()))
         };
@@ -501,6 +508,14 @@ impl Work<'_> {
             json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } })
         };
         let call = &params["toolCall"];
+        // Antigravity asks before both its own and session tools. Even a
+        // refusal shows the model went on. A later completion would not.
+        // It counts a response before asking for the calls in it, and can run
+        // one to its end before it asks for the next.
+        if call["toolCallId"].as_str().is_some_and(|id| !id.is_empty()) {
+            self.task.results.read_through(self.preceding);
+            self.task.hear(Heard::Called);
+        }
         // A call is not run where the program could not then be let make it.
         if is_session_call(call) && may_allow {
             // The program allows a call three minutes and leave for one as

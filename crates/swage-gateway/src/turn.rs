@@ -2180,12 +2180,14 @@ async fn coordinate_turn(
     // own tool offer is known. Keep them out of the stored task so a
     // failed attempt cannot replay a stale delivery or stale tool hints.
     let mut user_message = before_inbound.canonical_content.clone();
+    let mut opening_posts = Vec::new();
     if workflow_run_id.is_some() && agent_call_scope.is_some() {
         let tools = runtime_launch::tools_withheld(&config)
             .is_none()
             .then_some(&dispatcher_build.dispatcher);
         match Box::pin(crate::workflow::board_posts(state, session_id, tools)).await {
-            Ok(posts) => {
+            Ok(mut posts) => {
+                opening_posts = posts.take_offers(prepared_turn_id);
                 for (turn, prefix) in posts.earlier {
                     if let Some(&index) = history.inputs.get(&turn) {
                         history.prefix_request(index, &prefix);
@@ -2489,6 +2491,26 @@ async fn coordinate_turn(
     } else {
         None
     };
+    let mut inputs: Vec<Arc<dyn swage_agent::request_input::RequestInputs>> = Vec::new();
+    if let Some(corrections) = &corrections {
+        inputs.push(corrections.clone());
+    }
+    if let (Some(run_id), Some(_)) = (workflow_run_id, agent_call_scope) {
+        let tools = runtime_launch::tools_withheld(&config)
+            .is_none()
+            .then_some(&dispatcher);
+        let tools = crate::workflow::BoardTools::of(tools);
+        inputs.push(Arc::new(crate::workflow::Arrivals::new(
+            state, run_id, tools,
+        )));
+    }
+
+    // On record before the first request can leave, so that a turn cut off in
+    // it leaves word that the worker may have had them.
+    if !opening_posts.is_empty() {
+        state.storage.offer_board_posts(opening_posts).await?;
+    }
+
     // Counted before the runtime can return, or a shutdown could look for
     // what is still to be written between the two and find nothing.
     let recording = state.record_writes.token();
@@ -2496,7 +2518,7 @@ async fn coordinate_turn(
         launch_turn_runtime(
             state,
             RuntimeLaunch {
-                corrections: corrections.clone(),
+                inputs,
                 config: &config,
                 session_id,
                 thread_id,

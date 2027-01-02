@@ -61,6 +61,12 @@ fn session(ctx: &dyn ToolContext) -> Result<Uuid, ToolError> {
     ctx.session_id().parse().map_err(|e| invalid(NAME, e))
 }
 
+/// The run's page in the app, where the person can open what an agent is not
+/// shown.
+fn page(run_id: Uuid) -> String {
+    format!("/workflow-runs/{run_id}")
+}
+
 async fn ending(
     state: &AppState,
     run: WorkflowRunRecord,
@@ -94,7 +100,7 @@ async fn read(
     let mut value = status::run_value(state, run, request, session(ctx)?)
         .await
         .map_err(|e| failed(NAME, e))?;
-    value["view_url"] = json!(format!("/workflow-runs/{}", run.id));
+    value["view_url"] = json!(page(run.id));
     let questions = questions::for_run(state, ctx, run, here, only, false).await?;
     let fields = value.as_object_mut().expect("run");
     for key in ["holds", "open_hold_count", "latest_decision_seq"] {
@@ -211,10 +217,14 @@ async fn execute(op: &Operation, p: Value, ctx: &dyn ToolContext) -> Result<Valu
             .filter(|r| anywhere || r.topic_id == own)
             .ok_or_else(|| failed(NAME, format!("workflow run {run_id} was not found")))?;
         if p["view"] == "journal" {
-            return route("get_workflow_run", run_id, ctx).await;
+            let mut journal = route("get_workflow_run", run_id, ctx).await?;
+            journal["view_url"] = json!(page(run_id));
+            return Ok(journal);
         }
         if p["view"] == "ending" {
-            return ending(state, run, anywhere, session(ctx)?).await;
+            let mut ending = ending(state, run, anywhere, session(ctx)?).await?;
+            ending["view_url"] = json!(page(run_id));
+            return Ok(ending);
         }
         runs.push(
             read(

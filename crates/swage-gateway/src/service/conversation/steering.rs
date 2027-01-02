@@ -5,7 +5,10 @@
 use std::collections::{HashMap, HashSet};
 
 use swage_core::{GatewayError, Role};
-use swage_storage::{Message, MessageOrigin, Storage, request_input::ReceivedBy};
+use swage_storage::{
+    Message, MessageOrigin, Storage,
+    request_input::{InputReceipt, ReceivedBy},
+};
 use uuid::Uuid;
 
 /// The order the requests carried the inputs in. A program can make several
@@ -28,6 +31,30 @@ impl Place {
         self.round > round
             || (self.round == round && self.after_call.is_some() && self.after_call >= call)
     }
+}
+
+/// Where a receipt puts its input, and the program that took it without
+/// saying which request it went into.
+pub(crate) fn place_of(receipt: InputReceipt) -> (Place, Option<String>) {
+    let (sequence, after_call, sent_to) = match receipt.request {
+        ReceivedBy::SentToProgram {
+            program,
+            after_call_position,
+        } => (0, after_call_position, Some(program)),
+        ReceivedBy::Program {
+            sequence,
+            after_call_position,
+            ..
+        } => (sequence, after_call_position, None),
+        ReceivedBy::Attempt { .. } | ReceivedBy::Generic => (0, None, None),
+    };
+    let place = Place {
+        round: receipt.offer.round,
+        sequence,
+        position: receipt.offer.position,
+        after_call,
+    };
+    (place, sent_to)
 }
 
 /// Join only to rows in this read. A request can settle between the thread
@@ -57,30 +84,7 @@ pub(crate) async fn places(
         if candidates.get(&id) != Some(&turn) {
             continue;
         }
-        let (sequence, after_call, sent_to) = match receipt.request {
-            ReceivedBy::SentToProgram {
-                program,
-                after_call_position,
-            } => (0, after_call_position, Some(program)),
-            ReceivedBy::Program {
-                sequence,
-                after_call_position,
-                ..
-            } => (sequence, after_call_position, None),
-            ReceivedBy::Attempt { .. } | ReceivedBy::Generic => (0, None, None),
-        };
-        places.insert(
-            id,
-            (
-                Place {
-                    round: receipt.offer.round,
-                    sequence,
-                    position: receipt.offer.position,
-                    after_call,
-                },
-                sent_to,
-            ),
-        );
+        places.insert(id, place_of(receipt));
     }
     Ok(places)
 }

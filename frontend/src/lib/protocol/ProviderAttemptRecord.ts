@@ -20,6 +20,18 @@ provider_id?: string | null, model_id: string,
  */
 contributed_output?: boolean,
 /**
+ * Some of that output was words of the reply, and the turn keeps them.
+ * Words held back for a step that never got to them are not kept. A call
+ * the model made is in the turn's own record.
+ */
+contributed_reply?: boolean,
+/**
+ * The reply is whole and the steps after the model call have yet to
+ * settle it. Still so where the turn ended before they had, and the turn
+ * then keeps none of it.
+ */
+reply_undecided?: boolean,
+/**
  * Stable position in the provider chain, independent of retry number and
  * cooldown order. A standalone provider uses `direct`.
  */

@@ -35,6 +35,7 @@ fn listed(directory: &BoardDirectory, id: Uuid) -> &BoardMember {
 /// What became of a post for each member it went to.
 pub(super) fn recipients<'a>(
     directory: &BoardDirectory,
+    ended: bool,
     deliveries: impl IntoIterator<Item = &'a BoardDelivery>,
 ) -> Vec<Value> {
     deliveries
@@ -43,16 +44,57 @@ pub(super) fn recipients<'a>(
             let member = listed(directory, d.member_id);
             let mut value = json!({"address": member.address});
             let status = match &d.delivery {
-                BoardDeliveryState::Waiting => "waiting",
+                BoardDeliveryState::Waiting { may_have_arrived } => {
+                    if let Some(turn) = member.at_work {
+                        value["at_work"] = json!(turn);
+                    }
+                    if *may_have_arrived {
+                        value["may_have_arrived"] = json!(true);
+                    }
+                    "waiting"
+                }
                 BoardDeliveryState::Inbox { .. } => "in_inbox",
+                BoardDeliveryState::Unconfirmed {
+                    via, turn_state, ..
+                } => {
+                    value["via"] = json!(via);
+                    value["turn_state"] = json!(turn_state);
+                    "unconfirmed"
+                }
                 BoardDeliveryState::Sent {
-                    turn_failed: true, ..
-                } => "turn_failed",
-                BoardDeliveryState::Sent {
-                    notice_only: true, ..
-                } => "sent_in_part",
-                BoardDeliveryState::Sent { .. } => "sent",
-                BoardDeliveryState::Missed { reason } => {
+                    turn_state,
+                    notice_only,
+                    joined,
+                    ..
+                } => {
+                    use swage_protocol::client::conversation::TurnState;
+                    value["turn_state"] = json!(turn_state);
+                    if *joined {
+                        value["joined"] = json!(true);
+                    }
+                    if matches!(
+                        turn_state,
+                        TurnState::Failed
+                            | TurnState::Interrupted
+                            | TurnState::Cancelled
+                            | TurnState::Incomplete
+                            | TurnState::Refused
+                    ) {
+                        value["notice_only"] = json!(notice_only);
+                        "turn_failed"
+                    } else if *notice_only {
+                        "sent_in_part"
+                    } else {
+                        "sent"
+                    }
+                }
+                BoardDeliveryState::Missed {
+                    reason,
+                    may_have_arrived,
+                } => {
+                    if *may_have_arrived {
+                        value["may_have_arrived"] = json!(true);
+                    }
                     value["missed_because"] = json!(reason);
                     "missed"
                 }
@@ -61,8 +103,17 @@ pub(super) fn recipients<'a>(
             if d.reason == BoardDeliveryReason::Question {
                 value["needs_answer"] = json!(true);
                 value["answer_post_id"] = json!(d.answer_post_id);
-                if d.answer_post_id.is_none() && member.cannot_post {
-                    value["cannot_answer"] = json!(true);
+                // A closed worker keeps its name on old posts. Whether it
+                // had a posting tool before it left no longer matters.
+                let barred = if ended {
+                    Some("run_ended")
+                } else if !member.available {
+                    Some("worker_closed")
+                } else {
+                    member.cannot_post.then_some("no_way_to_post")
+                };
+                if let (None, Some(why)) = (d.answer_post_id, barred) {
+                    value["cannot_answer"] = json!(why);
                 }
             }
             value
@@ -105,6 +156,7 @@ fn post_value(board: &WorkflowBoard, reader: Uuid, post: &BoardPost) -> Value {
     if post.author_id == reader {
         value["recipients"] = json!(recipients(
             &board.directory,
+            board.ended,
             board.deliveries.iter().filter(|d| d.post_id == post.id),
         ));
     }
@@ -188,6 +240,7 @@ pub(super) fn messages(board: &WorkflowBoard, reader: Uuid, after: Option<u64>) 
             let mut value = question(board, post);
             value["recipients"] = json!(recipients(
                 &board.directory,
+                board.ended,
                 board.deliveries.iter().filter(|d| {
                     d.post_id == post.id && d.reason == BoardDeliveryReason::Question
                 }),

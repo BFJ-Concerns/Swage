@@ -21,7 +21,7 @@ use swage_core::{
     ProviderError, ProviderResponseWitness, StreamChunk, ToolCall, ToolCompletionRequest,
     ToolCompletionResponse,
 };
-use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
+use swage_protocol::client::provider_account::{HandedOverPost, TranslatedRequestEnvelope};
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
 use crate::http::{build_provider_client, map_keyed_http_error, provider_read_bound};
@@ -188,7 +188,7 @@ impl TranslatedProvider {
         let model = self.model_for(&request);
         let body = round.prepare(&model, &request).await?;
         let post = Self::prepare_post(&self.config, label, &url, &body)?;
-        let document = request_document(label, &model, body);
+        let document = request_document(label, &model, body, &request.messages);
         let Exchange { reply, .. } = Self::exchange(
             &self.config,
             label,
@@ -215,8 +215,50 @@ const ADAPTED_ENDPOINT: &str = "adapted endpoint";
 
 /// The record's account of a request: the shape every adapter's snapshot
 /// takes, with `body` the endpoint's own document.
-fn request_document(label: &str, model: &str, body: Value) -> Value {
+fn request_document(
+    label: &str,
+    model: &str,
+    body: Value,
+    messages: &[swage_core::ChatMessage],
+) -> Value {
+    // A translator may encode or omit a post. Record what it was handed
+    // separately from the endpoint body.
+    let mut board_handover = Vec::new();
+    for message in messages
+        .iter()
+        .filter(|m| m.role() == swage_core::Role::User)
+    {
+        // The adapter receives tool results as replay parts on user
+        // messages. Never mistake quoted words in a result for a delivery.
+        if let Some(parts) = message.tool_replay() {
+            for part in parts {
+                if let swage_core::ToolReplayPart::ToolResult {
+                    content,
+                    is_error: false,
+                    ..
+                } = part
+                {
+                    let read = swage_core::board_post::read_ids(content).into_iter();
+                    board_handover.extend(read.map(|post_id| HandedOverPost {
+                        post_id,
+                        shown: None,
+                    }));
+                }
+            }
+        } else {
+            for part in message.content() {
+                if let swage_core::ContentPart::Text { text } = part {
+                    let given = swage_core::board_post::deliveries(text).into_iter();
+                    board_handover.extend(given.map(|(post_id, shown)| HandedOverPost {
+                        post_id,
+                        shown: Some(shown.to_owned()),
+                    }));
+                }
+            }
+        }
+    }
     serde_json::to_value(TranslatedRequestEnvelope {
+        board_handover,
         provider: label.to_owned(),
         model_id: model.to_owned(),
         stream: false,
@@ -355,6 +397,7 @@ impl LlmProvider for TranslatedProvider {
             self.translator.label(),
             &self.model_for(request),
             Value::Null,
+            &[],
         )
     }
 
@@ -474,7 +517,7 @@ impl LlmProvider for TranslatedProvider {
                 Ok(post) => post,
                 Err(error) => return fail(error),
             };
-            let document = request_document(&label, &model, body);
+            let document = request_document(&label, &model, body, &request.messages);
             let left = crate::call_wrapper::Marked {
                 request: crate::call_wrapper::StreamDeparture::held(&tx),
                 left: {

@@ -136,6 +136,12 @@ impl ToolBlocks {
     }
 }
 
+/// Whether a chunk is words of the model's reply, and not its reasoning or a
+/// call.
+pub(crate) fn is_reply(chunk: &StreamChunk) -> bool {
+    matches!(chunk, StreamChunk::Delta { .. }) && contains_user_visible_content(chunk)
+}
+
 /// Whether a stream chunk commits the current provider attempt because response
 /// content the user could observe has escaped the reliability wrappers.
 ///

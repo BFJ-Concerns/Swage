@@ -1971,11 +1971,20 @@ CREATE TABLE workflow_board_deliveries (
     inbox_at TEXT,
     turn_id TEXT,
     notice_only INTEGER CHECK (notice_only IN (0, 1)),
-    -- What accompanied the original task. A later tool read may upgrade
+    turn_state TEXT,
+    unconfirmed_by TEXT,
+    -- What Swage itself put before the worker. A later tool read may upgrade
     -- the receipt without changing what belongs in that earlier turn.
-    prefix_turn_id TEXT,
-    prefix_body TEXT,
-    prefix_whole INTEGER CHECK (prefix_whole IN (0, 1)),
+    carried_turn_id TEXT,
+    carried_body TEXT,
+    carried_whole INTEGER CHECK (carried_whole IN (0, 1)),
+    carried_unconfirmed INTEGER NOT NULL DEFAULT 0 CHECK (carried_unconfirmed IN (0, 1)),
+    -- Set where the post joined that turn once it was under way: the request
+    -- that first carried it, and its place there. Replay puts it back there.
+    -- Unset where it came with the turn's task.
+    joined_round INTEGER CHECK (joined_round > 0),
+    joined_position INTEGER CHECK (joined_position >= 0),
+    joined_request TEXT CHECK (json_valid(joined_request)),
     missed_reason TEXT,
     -- The sole answer link. Read in reverse for BoardPostRequest.answers.
     answer_post_id TEXT,
@@ -1986,9 +1995,12 @@ CREATE TABLE workflow_board_deliveries (
     CHECK ((state = 'inbox') = (inbox_at IS NOT NULL)),
     CHECK ((state = 'sent') = (turn_id IS NOT NULL)),
     CHECK ((state = 'sent') = (notice_only IS NOT NULL)),
-    CHECK ((prefix_turn_id IS NULL) = (prefix_body IS NULL)),
-    CHECK ((prefix_turn_id IS NULL) = (prefix_whole IS NULL)),
-    CHECK (prefix_turn_id IS NULL OR state = 'sent'),
+    CHECK ((carried_turn_id IS NULL) = (carried_body IS NULL)),
+    CHECK ((carried_turn_id IS NULL) = (carried_whole IS NULL)),
+    CHECK (carried_turn_id IS NULL OR state = 'sent'),
+    CHECK (joined_round IS NULL OR carried_turn_id IS NOT NULL),
+    CHECK ((joined_round IS NULL) = (joined_position IS NULL)),
+    CHECK ((joined_round IS NULL) = (joined_request IS NULL)),
     CHECK ((state = 'missed') = (missed_reason IS NOT NULL)),
     FOREIGN KEY (run_id, post_id) REFERENCES workflow_board_posts(run_id, id) ON DELETE CASCADE,
     FOREIGN KEY (run_id, member_id) REFERENCES workflow_board_members(run_id, id),
@@ -1997,6 +2009,52 @@ CREATE TABLE workflow_board_deliveries (
 
 CREATE INDEX idx_workflow_board_waiting ON workflow_board_deliveries(run_id, member_id)
     WHERE state = 'waiting';
+CREATE INDEX idx_workflow_board_joined ON workflow_board_deliveries(carried_turn_id)
+    WHERE joined_round IS NOT NULL;
+
+-- The receipt and the turn can settle in either order. Keep the ending
+-- even if the run later removes its temporary worker conversations.
+CREATE INDEX idx_board_delivery_turn ON workflow_board_deliveries(turn_id)
+    WHERE turn_id IS NOT NULL;
+CREATE TRIGGER trg_board_delivery_turn
+    AFTER UPDATE OF turn_id ON workflow_board_deliveries
+    WHEN NEW.turn_id IS NOT NULL
+    BEGIN
+        UPDATE workflow_board_deliveries SET turn_state=(SELECT state FROM turns WHERE id=NEW.turn_id)
+        WHERE run_id=NEW.run_id AND post_id=NEW.post_id AND member_id=NEW.member_id;
+    END;
+CREATE TRIGGER trg_board_turn_ending
+    AFTER UPDATE OF state ON turns WHEN OLD.state <> NEW.state
+    BEGIN
+        UPDATE workflow_board_deliveries SET turn_state=NEW.state WHERE turn_id=NEW.id;
+    END;
+
+-- A waiting post put before a worker's model and not known to have been
+-- answered: with the task a turn opened on, as round 0, or in a request of a
+-- turn under way, before the request leaves, whether Swage put it there or the
+-- worker had read it with a tool. It proves nothing: a later round
+-- may offer the same post again, and settling the delivery removes all its
+-- offers. One left by a turn that has ended is how whoever is sent the post
+-- again is told that they may have had it.
+CREATE TABLE workflow_board_offers (
+    run_id TEXT NOT NULL,
+    post_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL CHECK (round >= 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    shown_body TEXT NOT NULL,
+    -- What became of the latest request with it. 'refused' is the one proof
+    -- that the model had nothing to act on. 'unknown' stands until a request
+    -- ends, and for good where Swage stops first. 'maybe_read' stands whatever
+    -- becomes of a later request.
+    outcome TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (outcome IN ('unknown', 'refused', 'maybe_read')),
+    PRIMARY KEY (run_id, post_id, member_id, turn_id, round),
+    FOREIGN KEY (run_id, post_id, member_id)
+        REFERENCES workflow_board_deliveries(run_id, post_id, member_id) ON DELETE CASCADE
+);
+CREATE INDEX idx_workflow_board_offers_turn ON workflow_board_offers(turn_id);
 
 CREATE TABLE provider_rounds (
     id TEXT NOT NULL PRIMARY KEY,

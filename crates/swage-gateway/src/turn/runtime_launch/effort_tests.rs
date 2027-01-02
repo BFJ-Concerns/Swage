@@ -547,6 +547,8 @@ async fn the_turn_snapshot_records_the_output_limit_of_the_resend() {
                     provider_id: Some("anthropic".into()),
                     model_id: "claude-haiku-4-5".into(),
                     contributed_output: false,
+                    contributed_reply: false,
+                    reply_undecided: false,
                     route_id: "direct".into(),
                     destination: None,
                     request: Some(serde_json::json!({"body": {"max_tokens": limit}})),

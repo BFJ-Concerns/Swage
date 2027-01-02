@@ -97,10 +97,31 @@ pub struct AnsweredRequest<'a> {
 }
 
 impl AnsweredRequest<'_> {
-    /// Whether the attempt ended before its response was complete, having
-    /// contributed something of it, which may be reasoning alone.
-    pub fn broke_off(&self) -> bool {
-        !self.generic && self.record["outcome"] != "succeeded"
+    /// Whether the turn may have kept nothing of the response: the attempt
+    /// ended before it was complete, having contributed something of it, which
+    /// may be reasoning alone, or steps have yet to settle the whole of it.
+    pub fn is_unsettled(&self) -> bool {
+        !self.generic
+            && (self.record["outcome"] != "succeeded" || self.record["reply_undecided"] == true)
+    }
+
+    /// Whether some of that was words of the model's reply that the turn
+    /// keeps. A call it made is in the turn's own record.
+    pub fn contributed_reply(&self) -> bool {
+        self.record["contributed_reply"] == true
+    }
+
+    pub fn round(&self) -> u64 {
+        self.record["round"].as_u64().unwrap_or_default()
+    }
+
+    pub fn received_by(&self) -> Option<ReceivedBy> {
+        if self.generic {
+            return Some(ReceivedBy::Generic);
+        }
+        Some(ReceivedBy::Attempt {
+            id: self.record["id"].as_str()?.to_owned(),
+        })
     }
 
     /// Match the offered item against the actual body in this provider's
@@ -135,16 +156,9 @@ impl AnsweredRequest<'_> {
         {
             return None;
         }
-        let request = if self.generic {
-            ReceivedBy::Generic
-        } else {
-            ReceivedBy::Attempt {
-                id: self.record["id"].as_str()?.to_owned(),
-            }
-        };
         Some(InputReceipt {
             offer: offer.clone(),
-            request,
+            request: self.received_by()?,
         })
     }
 }

@@ -20,9 +20,10 @@ pub(crate) struct Corrections {
     config: ResolvedConfig,
     events: mpsc::UnboundedSender<ServerEvent>,
     available: AtomicBool,
-    // The loop can already be preparing the following request while the
-    // previous one is still being recorded. Don't re-admit the same row,
-    // even if compaction has since removed it from the working context.
+    // What came of admitting each row, or `None` where it is left to the
+    // queue. A row is admitted once and given again with every ask until it
+    // is received: whoever makes the request knows whether the message is in
+    // it, and one picked up as a program finished a round is in none.
     visited: Mutex<HashMap<Uuid, Option<Arrival>>>,
     offered: AtomicBool,
 }
@@ -134,7 +135,7 @@ impl RequestInputs for Corrections {
         &self,
         execution: &TurnExecutionContext,
         _round: usize,
-        messages: &[ChatMessage],
+        _messages: &[ChatMessage],
     ) -> Result<Vec<Arrival>, AgentError> {
         if !self.available.swap(true, Ordering::Relaxed) {
             let _ = self.events.send(ServerEvent::SteeringAvailable {
@@ -165,16 +166,9 @@ impl RequestInputs for Corrections {
             {
                 continue;
             }
-            // A wrapper can omit an arrival in one request while the
-            // agent retains it for the next. Keep recording offers while
-            // those exact parts survive, without reinserting a removed row.
             let mut visited = self.visited.lock().await;
             if let Some(previous) = visited.get(&input.id) {
-                if let Some(arrival) = previous
-                    && messages.contains(arrival.message())
-                {
-                    arrivals.push(arrival.clone());
-                }
+                arrivals.extend(previous.clone());
                 continue;
             }
             let attachments = super::message_attachments(&input.attachments)

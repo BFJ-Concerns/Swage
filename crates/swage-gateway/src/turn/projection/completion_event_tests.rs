@@ -955,6 +955,8 @@ async fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
         provider_id: Some("openai".into()),
         model_id: "serving-model".into(),
         contributed_output: true,
+        contributed_reply: false,
+        reply_undecided: false,
         route_id: "direct".into(),
         destination: None,
         request: None,

@@ -15,7 +15,9 @@ use crate::{
     state::AppState,
     tool::workflow_definitions::{BoardUse, WORKFLOW_CONTROL},
     turn::{HandedWork, Limits},
-    workflow::agent_call::{BARE_WORKFLOW_AGENT_ID, choose_worker_model, effective_call_tools},
+    workflow::agent_call::{
+        BARE_WORKFLOW_AGENT_ID, WorkerModelChoice, continued_catalogue, effective_call_tools,
+    },
 };
 
 /// Set [`cannot_post`](swage_protocol::client::workflow::board::BoardMember)
@@ -90,9 +92,24 @@ impl Team {
             Some(id) => state.storage.get_session(id).await?,
             None => None,
         };
-        let session = match session {
-            Some(session) => session,
-            None => self.session_to_open(state, worker).await?,
+        let (session, scope) = match session {
+            Some(session) => {
+                let scope = continued_catalogue(&session);
+                (session, scope)
+            }
+            None => {
+                let choice: WorkerModelChoice = worker
+                    .model_choice
+                    .as_ref()
+                    .map(|name| serde_json::from_value(serde_json::json!(name)))
+                    .transpose()
+                    .map_err(|e| GatewayError::ConfigError(e.to_string()))?
+                    .unwrap_or(WorkerModelChoice::RunDefault);
+                (
+                    self.session_to_open(state, worker)?,
+                    choice.catalogue(&self.run.models).cloned(),
+                )
+            }
         };
         let place = crate::question::session_question_place(&session, &self.topic, None);
         let limits = Limits::from_stored(self.run.limits_handed_on.as_ref())?
@@ -110,11 +127,16 @@ impl Team {
             &work,
         )
         .await?;
-        // A model that takes no tools posts nothing, whatever it is granted.
-        // One this scope's catalogue does not list says nothing either way.
-        if let Some(model) = &session.selected_model_id
-            && config.models.entries.contains_key(model)
-        {
+        if let Some(scope) = scope {
+            let catalogue = crate::workflow::staffing::scoped_catalogue_config(state, &scope)
+                .await
+                .map_err(|error| GatewayError::ConfigError(error.message().to_owned()))?;
+            crate::turn::WorkflowModelCatalogue::capture(&catalogue).apply(&mut config);
+        }
+        if let Some(model) = &session.selected_model_id {
+            if !config.models.entries.contains_key(model) {
+                return Ok(false);
+            }
             config.models.default.clone_from(model);
         }
         Ok(
@@ -125,24 +147,13 @@ impl Team {
 
     /// The session a worker's first turn would open, for one that has not
     /// finished a turn yet.
-    async fn session_to_open(
+    fn session_to_open(
         &self,
         state: &AppState,
         worker: &BoardWorkerSettings,
     ) -> Result<Session, GatewayError> {
         let open: HeldWorkerOpen = serde_json::from_value(worker.creation.clone())
             .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
-        let model = choose_worker_model(
-            state,
-            self.topic.id,
-            &self.run.models,
-            open.agent.as_deref(),
-            open.task.as_deref(),
-            open.model.as_deref(),
-        )
-        .await
-        .key
-        .or(open.model);
         let agent_id = open.agent.unwrap_or(BARE_WORKFLOW_AGENT_ID.to_owned());
         // Settled here, since resolving it for a session keeps it there.
         let choice = crate::turn::load_session_config(state, &self.topic.location(), &agent_id)?
@@ -166,7 +177,7 @@ impl Team {
             },
             delegated_selection: None,
             metadata: None,
-            selected_model_id: model,
+            selected_model_id: open.model,
             unmatched_model_choice: None,
             active_workspace_attachment_id: None,
             archived_at: None,

@@ -204,6 +204,8 @@ struct Scripted {
     /// Swage is gone this long after the turn began, whatever is going on,
     /// and what it had yet to write is not written.
     gone_after: Option<std::time::Duration>,
+    /// The session the turn is in, in place of one made for it.
+    session: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -321,6 +323,7 @@ impl Scripted {
             starts: None,
             price: None,
             gone_after: None,
+            session: None,
         }
     }
 
@@ -347,6 +350,7 @@ impl Scripted {
             None,
         )
         .await;
+        let session_id = self.session.unwrap_or(session_id);
         if let Some(price) = self.price {
             let mut config = state.active_config();
             for model in ["fake-codex", "fallback"] {
@@ -5391,4 +5395,52 @@ fn the_account_says_what_codex_s_turns_are_billed_to() {
     let other = account_billed(&json!({"type":"somethingNew"}));
     assert_eq!(other.kind, ProviderAccountKind::OwnSetup);
     assert_eq!(other.named.as_deref(), Some("somethingNew"));
+}
+
+/// The model can answer with another tool, then lose the connection
+/// without saying a word. Only what preceded the response with that call was
+/// read: Codex runs a call while the response that made it still arrives, so
+/// one response can make another after the first has its result.
+#[tokio::test]
+async fn codex_continuing_with_a_tool_confirms_only_the_earlier_read() {
+    for same_response in [false, true] {
+        let read = |id: &str| {
+            json!({"jsonrpc":"2.0","id":id,"method":"item/tool/call",
+            "params":{"tool":"file_read","callId":id,"arguments":{
+                "run_id":"run","post":{"post_id":id,"body":"Use wide gutters."}
+            }}})
+        };
+        let dispatcher =
+            ToolDispatcher::allow_all([Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>]);
+        let mut then = vec![read("second")];
+        if !same_response {
+            let ended = json!({"jsonrpc":"2.0","method":"rawResponse/completed",
+            "params":{"responseId":"one"}});
+            then.insert(0, ended);
+        }
+        let scenario = json!({"steps":[
+            opening(), turn_sending([read("first")]),
+            {"receive":{"id":"first"},"send":then},
+            {"receive":{"id":"second"},"send":[
+                raw(json!({"type":"function_call_output","call_id":"second","output":"done"})),
+                {"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{
+                    "id":"fake-turn","status":"failed","error":{"message":"connection lost"}
+                }}}
+            ]}
+        ]});
+        let (result, _, _, events) = run_scripted_turn(scenario, dispatcher).await;
+        assert!(result.is_err());
+        let records = attempts(&events);
+        let request = records.last().unwrap().request.as_ref().unwrap();
+        for (id, received) in [("first", !same_response), ("second", false)] {
+            let post = swage_storage::board_evidence::Post {
+                run: "run",
+                discussion: None,
+                id,
+                seq: 1,
+                body: "Use wide gutters.",
+            };
+            assert_eq!(post.carried(request).whole, received, "{request}");
+        }
+    }
 }

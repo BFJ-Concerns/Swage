@@ -232,9 +232,6 @@ async fn rebuild_thread_history(
             .or_default()
             .push((places[&message.id].0, input));
     }
-    for inputs in replay.steers.values_mut() {
-        inputs.sort_by_key(|(place, _)| *place);
-    }
     // Each opening message a turn was sent carries the time the turn began, the
     // current turn's included, as it did on the turn's own requests: every
     // one of them, so that whichever a compaction or a cut keeps still says
@@ -253,6 +250,20 @@ async fn rebuild_thread_history(
         .collect();
     let mut turns = storage.list_turns_by_thread(thread_id).await?;
     turns.sort_by_key(|turn| written.get(&turn.id).copied().unwrap_or(usize::MAX));
+    // Posts that reached a workflow worker while it worked.
+    let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
+    for post in crate::workflow::joined_posts(storage, &ids).await? {
+        let turn_id = post.receipt.offer.turn_id;
+        let (place, _) = steering::place_of(post.receipt);
+        replay
+            .steers
+            .entry(turn_id)
+            .or_default()
+            .push((place, post.message));
+    }
+    for inputs in replay.steers.values_mut() {
+        inputs.sort_by_key(|(place, _)| *place);
+    }
     let turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = turns
         .iter()
         .map(|turn| (turn.id, turn.created_at))

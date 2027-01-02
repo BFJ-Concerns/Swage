@@ -338,6 +338,8 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         attempt: 1,
         provider_id: None,
         contributed_output: false,
+        contributed_reply: false,
+        reply_undecided: false,
         provider: "anthropic".into(),
         model_id: format!("served-{secret}"),
         route_id: "direct".into(),
@@ -968,6 +970,19 @@ async fn project_runtime(
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     runtime: impl Future<Output = ()> + Send + 'static,
 ) -> Option<String> {
+    project_run(state, session_id, turn_id, None, event_rx, ws_tx, runtime).await
+}
+
+/// The same, where the turn may be a worker's in a workflow run.
+async fn project_run(
+    state: &crate::state::AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    workflow_run_id: Option<Uuid>,
+    event_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    ws_tx: mpsc::UnboundedSender<ServerEvent>,
+    runtime: impl Future<Output = ()> + Send + 'static,
+) -> Option<String> {
     let report_json = serde_json::json!({
         "assembly_name": "default",
         "elements": [],
@@ -989,7 +1004,7 @@ async fn project_runtime(
         crate::turn::projection::TurnProjection {
             corrections: None,
             session_id,
-            workflow_run_id: None,
+            workflow_run_id,
             prepared_turn_id: turn_id,
             report: TurnReport::new(report_json),
             recording: state.record_writes.token(),
@@ -1010,6 +1025,94 @@ async fn project_runtime(
         .expect("the projection ends with the runtime");
     joined.unwrap();
     projected.record_integrity_lost
+}
+
+/// There need not be another provider request or journal entry for the
+/// entire wait. Keep the worker paused until the board's socket gets the
+/// signal to read the new receipt, including on the way out of a wait.
+#[tokio::test]
+async fn a_worker_wait_updates_the_live_board_before_any_more_work() {
+    use crate::websocket::{ServerEvent, work_surface::work_surface_signal};
+    use swage_core::ApprovalTimeoutPolicy;
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let turn_id = snapshot_turn(&state, session_id).await;
+    let run = Uuid::new_v4();
+    let broadcast = state.broadcast.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(async move {
+        let change = async |event| {
+            let mut channel = broadcast.subscribe();
+            tx.send(event).unwrap();
+            loop {
+                let event = channel.recv().await.unwrap();
+                if let Some(ServerEvent::WorkflowRunUpdated { run_id }) =
+                    work_surface_signal(&event)
+                {
+                    assert_eq!(run_id, run);
+                    break;
+                }
+            }
+        };
+        let ask = |approval_id| AgentEvent::ApprovalRequired {
+            approval_id,
+            turn_id,
+            agent_id: "editor".into(),
+            subject: crate::turn::test_support::tool_question("echo"),
+            alternatives: vec![],
+            offered: vec![swage_protocol::client::question::AnswerScope::Once],
+            tool_name: Some("echo".into()),
+            tool_arguments: None,
+            hook_name: None,
+            prompt: "Allow echo?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: ApprovalTimeoutPolicy::Reject,
+        };
+        let approval_id = Uuid::new_v4();
+        change(ask(approval_id)).await;
+        change(AgentEvent::ApprovalConfirmed {
+            approval_id,
+            decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+            reason: None,
+        })
+        .await;
+        let approval_id = Uuid::new_v4();
+        change(ask(approval_id)).await;
+        change(AgentEvent::ApprovalExpired {
+            approval_id,
+            timeout_policy: ApprovalTimeoutPolicy::Reject,
+        })
+        .await;
+        let delegate = || AgentEvent::DelegationStarted {
+            target_agent_id: "checker".into(),
+            task: "Check proofs".into(),
+        };
+        for success in [true, false] {
+            change(delegate()).await;
+            change(AgentEvent::DelegationCompleted {
+                target_agent_id: "checker".into(),
+                success,
+                incomplete_reason: None,
+            })
+            .await;
+        }
+        // A detached helper returns the call without completing the work.
+        change(delegate()).await;
+        change(AgentEvent::ToolEnd {
+            call_id: "delegate".into(),
+            tool_name: "delegate".into(),
+            status: "success".into(),
+            result: serde_json::json!({}),
+            admitted_as: None,
+            execution: None,
+            duration_ms: None,
+        })
+        .await;
+        42
+    });
+    let (views, _) = mpsc::unbounded_channel();
+    let worker = async { assert_eq!(worker.await.unwrap(), 42) };
+    project_run(&state, session_id, turn_id, Some(run), rx, views, worker).await;
 }
 
 /// A turn on a real store, with the value its one request holds.

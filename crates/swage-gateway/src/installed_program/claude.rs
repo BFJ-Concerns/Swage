@@ -584,6 +584,7 @@ async fn listen(
         task,
         message: String::new(),
         block: 0,
+        previous_results: 0,
         usage: Map::new(),
     };
     let mut offers = std::pin::pin!(task.offers());
@@ -672,6 +673,7 @@ async fn listen(
                     task.hear(Heard::InputsAnswered {
                         request_id: id.to_owned(),
                         sequence: responses.len(),
+                        whole: false,
                     });
                 }
                 said.piece(event);
@@ -705,6 +707,7 @@ struct Said<'a> {
     task: &'a Task<'a>,
     message: String,
     block: u64,
+    previous_results: usize,
     /// The call's tokens as counted so far, by Anthropic's names for them;
     /// empty once the turn has been told of them.
     usage: Map<String, Value>,
@@ -724,20 +727,30 @@ impl Said<'_> {
                 // The program makes a call that broke off again.
                 self.tell_usage(false);
                 self.message = text(&event["message"], "id");
+                self.previous_results = task.results.handed_over();
                 self.count(&event["message"]["usage"]);
                 task.hear(Heard::Model {
                     model: text(&event["message"], "model"),
                     provider: None,
                 });
             }
-            "content_block_start" => self.block = event["index"].as_u64().unwrap_or_default(),
+            "content_block_start" => {
+                self.block = event["index"].as_u64().unwrap_or_default();
+                if event["content_block"]["type"] == "tool_use" {
+                    task.results.read_through(self.previous_results);
+                    task.hear(Heard::Called);
+                }
+            }
             "content_block_delta" => {
                 let delta = &event["delta"];
                 match delta["type"].as_str().unwrap_or_default() {
-                    "text_delta" => task.hear(Heard::Text {
-                        message: format!("{}/{}", self.message, self.block),
-                        text: text(delta, "text"),
-                    }),
+                    "text_delta" => {
+                        task.results.spoken_after(self.previous_results);
+                        task.hear(Heard::Text {
+                            message: format!("{}/{}", self.message, self.block),
+                            text: text(delta, "text"),
+                        });
+                    }
                     "thinking_delta" => task.hear(Heard::Reasoning(text(delta, "thinking"))),
                     _ => {}
                 }

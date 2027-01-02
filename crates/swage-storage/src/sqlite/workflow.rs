@@ -1,5 +1,5 @@
 mod board;
-pub(super) use board::record_deliveries;
+pub(super) use board::{arrival, record_deliveries};
 
 use crate::{BoardPublication, BoardResult, NewBoardPost};
 use async_trait::async_trait;
@@ -640,28 +640,33 @@ impl WorkflowStore for SqliteStorage {
             .await
     }
 
-    async fn board_prefixes(
+    async fn board_carried(
         &self,
         run_id: Uuid,
         member_id: Uuid,
-    ) -> Result<std::collections::HashMap<Uuid, crate::BoardPrefix>, StorageError> {
+    ) -> Result<std::collections::HashMap<Uuid, crate::BoardCarried>, StorageError> {
+        self.with_conn(move |conn| board::carried(conn, run_id, member_id))
+            .await
+    }
+
+    async fn board_workers_in_turn(
+        &self,
+        run_id: Uuid,
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        self.with_conn(move |conn| board::workers_in_turn(conn, run_id))
+            .await
+    }
+
+    async fn board_mail(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
+        self.with_conn(move |conn| board::mail(conn, session_id))
+            .await
+    }
+
+    async fn offer_board_posts(&self, offers: Vec<crate::BoardOffer>) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
-            conn.prepare_cached(
-                "SELECT post_id, prefix_turn_id, swage_mask(prefix_body), prefix_whole
-                 FROM workflow_board_deliveries
-                 WHERE run_id=?1 AND member_id=?2 AND prefix_turn_id IS NOT NULL",
-            )?
-            .query_map(params![run_id.to_string(), member_id.to_string()], |row| {
-                Ok((
-                    uuid(row.get(0)?)?,
-                    crate::BoardPrefix {
-                        turn_id: uuid(row.get(1)?)?,
-                        shown_body: row.get(2)?,
-                        whole: row.get(3)?,
-                    },
-                ))
-            })?
-            .collect()
+            let tx = conn.unchecked_transaction()?;
+            board::arrival::offer(&tx, &offers)?;
+            tx.commit()
         })
         .await
     }

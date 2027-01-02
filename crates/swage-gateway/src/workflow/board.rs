@@ -10,7 +10,9 @@ use swage_protocol::client::workflow::board::{
     BoardDestination, BoardDirectory, BoardFollowRequest, BoardMember, BoardPost, BoardPostRequest,
     BoardReceipt, BoardRole, BoardSetup, WorkflowBoard,
 };
-use swage_storage::{ActingAgent, BoardPublication, BoardRefusal, NewBoardPost, WorkflowStore};
+use swage_storage::{
+    ActingAgent, BoardPublication, BoardRefusal, NewBoardPost, Storage, WorkflowStore,
+};
 use uuid::Uuid;
 
 use super::internal;
@@ -24,8 +26,12 @@ use crate::{
 use axum::extract::State;
 use swage_core::secret_masking::mask_record_text;
 
+mod arrivals;
 mod delivery;
 mod posting;
+
+pub(crate) use super::incoming_posts::BoardTools;
+pub(crate) use arrivals::{Arrivals, WorkersAtWork, joined_posts};
 
 /// The refusal of a second answer from one member to one question.
 pub(crate) const QUESTION_ANSWERED: &str = "Your part of this question has already been answered.";
@@ -53,6 +59,7 @@ pub(super) fn opening_directory(
             role: BoardRole::Operator,
             available: true,
             cannot_post: false,
+            at_work: None,
         },
         BoardMember {
             id: Uuid::new_v4(),
@@ -61,6 +68,7 @@ pub(super) fn opening_directory(
             role: BoardRole::Workflow,
             available: true,
             cannot_post: false,
+            at_work: None,
         },
     ];
     let mut addresses: HashSet<_> = members.iter().map(|m| m.address.clone()).collect();
@@ -87,6 +95,7 @@ pub(super) fn opening_directory(
             role: BoardRole::Worker { worker_id },
             available: true,
             cannot_post: false,
+            at_work: None,
         });
     }
     Ok(BoardDirectory {
@@ -217,7 +226,7 @@ impl BoardAccess {
     /// to be told what became of a question.
     pub async fn directory_now(&self, state: &AppState) -> BoardDirectory {
         let mut directory = self.directory.clone();
-        posting::mark_who_cannot_post(state, &mut directory).await;
+        mark_members(state, &mut directory).await;
         let secrets = state.storage.registered_secret_values().current();
         mask_members(&mut directory, &secrets);
         directory
@@ -351,12 +360,21 @@ fn mask_post(post: &mut BoardPost, secrets: &[String]) {
     }
 }
 
-/// A board as a member reads it: masked, with who could not post now.
+/// Say of each member what only this moment tells.
+async fn mark_members(state: &AppState, directory: &mut BoardDirectory) {
+    posting::mark_who_cannot_post(state, directory).await;
+    if let Err(error) = arrivals::mark_who_is_at_work(state, directory).await {
+        tracing::warn!(run_id = %directory.run_id, %error, "cannot read who is at work");
+    }
+}
+
+/// A board as a member reads it: masked, with who could not post now and who
+/// is at work.
 async fn present(board: &mut WorkflowBoard, state: &AppState) {
     if !board.ended {
-        posting::mark_who_cannot_post(state, &mut board.directory).await;
+        mark_members(state, &mut board.directory).await;
     }
-    mask_board(board, state);
+    mask_board(board, state.storage.as_ref());
 }
 
 fn mask_members(directory: &mut BoardDirectory, secrets: &[String]) {
@@ -366,8 +384,8 @@ fn mask_members(directory: &mut BoardDirectory, secrets: &[String]) {
     }
 }
 
-pub(super) fn mask_board(board: &mut WorkflowBoard, state: &AppState) {
-    let secrets = state.storage.registered_secret_values().current();
+pub(super) fn mask_board(board: &mut WorkflowBoard, storage: &dyn Storage) {
+    let secrets = storage.registered_secret_values().current();
     if secrets.is_empty() {
         return;
     }
@@ -437,6 +455,17 @@ pub(crate) async fn follow_discussion(
         .map(Json)
 }
 
+impl BoardTools {
+    /// Of a turn that may be offered none at all.
+    pub(crate) fn of(dispatcher: Option<&ToolDispatcher>) -> Self {
+        let offers = |on_board: BoardUse| dispatcher.is_some_and(|d| d.offers_key(on_board.name()));
+        Self {
+            reads: offers(BoardUse::Read),
+            takes_part: offers(BoardUse::TakePart),
+        }
+    }
+}
+
 /// Board mail belongs to the attempt that can receive it. A fallback has
 /// its own dispatcher, even when it reuses the original task.
 pub(crate) async fn board_posts(
@@ -455,20 +484,25 @@ pub(crate) async fn board_posts(
     }) else {
         return Ok(delivery::WorkerPosts::default());
     };
-    let mut board = state
-        .storage
-        .board_snapshot_for(run_id, Some(me_id))
-        .await?;
-    mask_board(&mut board, state);
-    let Some(me) = board.directory.members.iter().find(|m| m.id == me_id) else {
+    let board = member_board(state.storage.as_ref(), run_id, me_id).await?;
+    let Some(mailbox) = delivery::Mailbox::of(&board, me_id) else {
         return Ok(delivery::WorkerPosts::default());
     };
-    let earlier = state.storage.board_prefixes(run_id, me.id).await?;
+    let earlier = state.storage.board_carried(run_id, me_id).await?;
     Ok(delivery::worker_posts(
-        &board,
-        me,
+        &mailbox,
         &earlier,
-        dispatcher.is_some_and(|d| d.offers_key(BoardUse::Read.name())),
-        dispatcher.is_some_and(|d| d.offers_key(BoardUse::TakePart.name())),
+        BoardTools::of(dispatcher),
     ))
+}
+
+/// The board as its text goes to this member's model.
+async fn member_board(
+    storage: &dyn Storage,
+    run_id: Uuid,
+    member_id: Uuid,
+) -> Result<WorkflowBoard, swage_core::StorageError> {
+    let mut board = storage.board_snapshot_for(run_id, Some(member_id)).await?;
+    mask_board(&mut board, storage);
+    Ok(board)
 }

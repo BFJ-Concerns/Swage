@@ -17,7 +17,6 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use serde_json::{Value, json};
-use swage_agent::HostedToolResult;
 use swage_core::ToolCall;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -25,7 +24,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::program::{Failure, Task};
-use super::requests::Asked;
+use super::requests::{Asked, Caller, Finished};
 
 /// What the program knows the tools' server by. Its model may see the name
 /// beside each tool's.
@@ -62,7 +61,7 @@ struct Calls {
 struct ReadyResult {
     tool: String,
     arguments: Value,
-    result: HostedToolResult,
+    result: Finished,
 }
 
 #[derive(Clone)]
@@ -154,13 +153,19 @@ impl ToolLink {
 }
 
 impl Calls {
-    async fn ask(&self, call: ToolCall) -> Option<HostedToolResult> {
+    async fn ask(&self, call: ToolCall) -> Option<Finished> {
         let (answer, answered) = oneshot::channel();
-        self.asks.send(Asked::Call { call, answer }).ok()?;
+        self.asks
+            .send(Asked::Call {
+                call,
+                by: Caller::Turn,
+                answer,
+            })
+            .ok()?;
         answered.await.ok()
     }
 
-    async fn take_ready(&self, call: &ToolCall) -> Option<HostedToolResult> {
+    async fn take_ready(&self, call: &ToolCall) -> Option<Finished> {
         let mut ready = self.ready.lock().await;
         // A program may write the arguments another way in the call than
         // where it asked leave. The result is still that call's: running it
@@ -224,7 +229,7 @@ async fn serve(State(served): State<Served>, headers: HeaderMap, body: Bytes) ->
                 None => served.calls.ask(call).await,
             };
             // A turn that is ending answers no more calls.
-            let Some(result) = result else {
+            let Some(result) = result.map(Finished::hand_over) else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
             let mut content = vec![json!({ "type": "text", "text": result.content })];

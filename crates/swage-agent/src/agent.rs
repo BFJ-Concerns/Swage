@@ -2982,10 +2982,12 @@ impl Agent {
                         .await?;
                     for inputs in &self.request_inputs {
                         let arrivals = inputs.pending(execution, round, &request.messages).await?;
+                        crate::request_input::append(&mut request.messages, &arrivals, |id| {
+                            conversation.is_pinned(id)
+                        });
                         for arrival in &arrivals {
                             conversation.pin(arrival.message().id());
                         }
-                        crate::request_input::append(&mut request.messages, &arrivals);
                         batches.push((inputs, arrivals));
                     }
                     if let Some(steps) = &self.model_call_steps {
@@ -3172,6 +3174,7 @@ impl Agent {
             let mut tokens_dirty = false;
             let mut last_tokens_flush: Option<std::time::Instant> = None;
             let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
+            let mut undecided: Option<swage_core::ProviderAttemptRecord> = None;
             // The attempt settles before the error arrives. Keep the route it
             // actually used, which can differ from the first one requested.
             let mut serving_route = None;
@@ -3236,12 +3239,15 @@ impl Agent {
                                 )
                                 .await;
                         }
-                        if let Some(record) = settled_attempt {
-                            let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
-                        }
                         // Where steps after the model call hold the round's
                         // text, none of it is kept, held text included.
                         let held_text = if held.is_none() { held_by_stream.text() } else { "" };
+                        if let Some(mut record) = settled_attempt {
+                            record.contributed_reply &= !(text.is_empty() && held_text.is_empty());
+                            record.reply_undecided = held.is_some()
+                                && record.outcome == swage_core::ProviderAttemptOutcome::Succeeded;
+                            let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
+                        }
                         self.persist_terminal_reasoning_best_effort(
                             execution.turn_id,
                             round,
@@ -3441,6 +3447,13 @@ impl Agent {
                                     }
                                     Some(record.clone())
                                 } else {
+                                    record.contributed_reply &= !text.is_empty();
+                                    // None of a held reply is the turn's
+                                    // until the steps have been.
+                                    record.reply_undecided = steps_after.is_some()
+                                        && record.outcome
+                                            == swage_core::ProviderAttemptOutcome::Succeeded;
+                                    undecided = record.reply_undecided.then(|| record.clone());
                                     None
                                 };
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
@@ -3726,6 +3739,14 @@ impl Agent {
                 self.check_required_step(execution, accumulated_prefix, reply_events)
                     .await?;
                 text = reply.text;
+                if let Some(mut record) = undecided.take() {
+                    record.reply_undecided = false;
+                    record.contributed_reply = !text.is_empty();
+                    let _ = event_tx.send(AgentEvent::ProviderAttempt {
+                        turn_id: execution.turn_id,
+                        record,
+                    });
+                }
                 let settled_calls = reply.tool_calls;
                 reply_events.show(&text);
                 // Keep the round's text and reasoning before calls can be interrupted.
@@ -3886,6 +3907,8 @@ mod reply_event_tests {
             provider_id: Some("test-provider".into()),
             model_id: "mock".into(),
             contributed_output: false,
+            contributed_reply: false,
+            reply_undecided: false,
             route_id: "direct".into(),
             destination: None,
             request: None,
@@ -3910,6 +3933,8 @@ mod reply_event_tests {
                 round: 0,
                 ended_at_ms: Some(2),
                 contributed_output: true,
+                contributed_reply: false,
+                reply_undecided: false,
                 ..active.clone()
             };
             let mut ready = futures::stream::iter([StreamChunk::ProviderAttempt(settled)]);

@@ -715,7 +715,8 @@ pub trait TurnQueueStore: Send + Sync {
         Ok(Default::default())
     }
 
-    /// The first requests that took queued messages, in replay order.
+    /// The first requests that took queued messages, and the board posts that
+    /// joined a turn under way, in replay order.
     async fn steering_receipts(
         &self,
         _turn_ids: &[Uuid],
@@ -3087,12 +3088,37 @@ pub trait WorkflowStore: Send + Sync {
         self.board_snapshot(run_id).await
     }
 
-    /// Earlier task deliveries by post id, excluding reads already in tool history.
-    async fn board_prefixes(
+    /// What Swage has put before a worker so far, by post id. What the worker
+    /// read for itself is in its tool history.
+    async fn board_carried(
         &self,
         run_id: Uuid,
         member_id: Uuid,
-    ) -> Result<std::collections::HashMap<Uuid, crate::BoardPrefix>, StorageError>;
+    ) -> Result<std::collections::HashMap<Uuid, crate::BoardCarried>, StorageError>;
+
+    /// The workers on a run's board that have a turn under way.
+    async fn board_workers_in_turn(
+        &self,
+        run_id: Uuid,
+    ) -> Result<std::collections::HashSet<Uuid>, StorageError> {
+        let _ = run_id;
+        Ok(std::collections::HashSet::new())
+    }
+
+    /// The run and member that a worker's turn under way acts as, where posts
+    /// wait for that member.
+    async fn board_mail(&self, session_id: Uuid) -> Result<Option<(Uuid, Uuid)>, StorageError> {
+        let _ = session_id;
+        Ok(None)
+    }
+
+    /// Record posts put into a turn's next request, before it leaves, or with
+    /// the task it opens on, as round 0. Each stays waiting until there is
+    /// proof that a request with it was answered.
+    async fn offer_board_posts(&self, offers: Vec<crate::BoardOffer>) -> Result<(), StorageError> {
+        let _ = offers;
+        Err(StorageError::QueryFailed("boards are unsupported".into()))
+    }
 
     async fn send_board_post(
         &self,
@@ -5929,11 +5955,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn board_prefixes(
+        async fn board_carried(
             &self,
             _: Uuid,
             _: Uuid,
-        ) -> Result<std::collections::HashMap<Uuid, crate::BoardPrefix>, StorageError> {
+        ) -> Result<std::collections::HashMap<Uuid, crate::BoardCarried>, StorageError> {
             unimplemented!()
         }
 

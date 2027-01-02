@@ -45,7 +45,7 @@ use self::turns::{CodexTurns, GoesOn, NotStarted, why};
 use self::work::Work;
 use super::process::Launcher;
 use super::program::{Failure, Heard, Program, Task, Worker, count};
-use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
+use super::requests::{COMMAND_TOOL, Caller, EDIT_TOOL, WRITE_TOOL};
 use super::{CallsOf, ProgramTurn, account, record_audit};
 use crate::completion_record::turn_cost::TurnCosts;
 use crate::state::{AppState, codex_app_server};
@@ -404,6 +404,12 @@ impl Thread {
         let told = self.work.note(notification);
         match told.and_then(|told| items::heard(&told, &self.id)) {
             Some(ended @ Heard::Did { .. }) if *since_stop => self.ended_since.push(ended),
+            Some(Heard::Began(call)) if turns.is_asked_for(params) => {
+                if let Some(said) = &mut self.said {
+                    said.requested(Some(&call.id), tell);
+                }
+                tell(Heard::Began(call));
+            }
             Some(heard) => tell(heard),
             None => {}
         }
@@ -848,7 +854,7 @@ impl<'a> Codex<'a> {
 
     async fn work_to_the_end(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
         let starting = self.begin(task, thread);
-        thread.said = Some(Said::on(&thread.opened, task.model));
+        thread.said = Some(Said::on(&thread.opened, task));
         let begun = tokio::time::timeout(thread.client.time_limit(), starting);
         let turn_id = match begun.await.unwrap_or_else(|_| {
             Err(NotStarted::Unsure(
@@ -891,11 +897,19 @@ impl<'a> Codex<'a> {
                         thread.client.refuse_stray(request);
                         continue;
                     }
+                    // What the turn did not ask for is an agent's of Codex's.
+                    let by = if self.turns.is_asked_for(&request.params) {
+                        Caller::Turn
+                    } else {
+                        Caller::Helper
+                    };
                     if request.method == "item/tool/call"
-                        && self.turns.is_asked_for(&request.params)
-                        && let Some(said) = &thread.said
+                        && by == Caller::Turn
+                        && let Some(said) = &mut thread.said
                     {
-                        said.served(&mut |heard| task.hear(heard));
+                        let tell = &mut |heard| task.hear(heard);
+                        said.served(tell);
+                        said.requested(request.params["callId"].as_str(), tell);
                     }
                     // The item was announced before the request about it.
                     let item = thread.work.asked_about(&request.params);
@@ -904,6 +918,7 @@ impl<'a> Codex<'a> {
                         &thread.client,
                         &self.limits,
                         request,
+                        by,
                         item.as_ref(),
                     ));
                 }
@@ -1086,16 +1101,45 @@ struct Said {
     rerouted_to: Option<String>,
     /// The messages whose text has arrived piece by piece.
     streamed: HashSet<String>,
+    requested: HashSet<String>,
+    results: super::requests::Results,
+    /// How many results the response now arriving had before it. `None`
+    /// between two responses.
+    preceding: Option<usize>,
 }
 
 impl Said {
-    /// On a thread that Codex `opened`, asked of `model`.
-    fn on(opened: &Value, model: &str) -> Self {
+    /// On a thread that Codex `opened` for this task.
+    fn on(opened: &Value, task: &Task<'_>) -> Self {
         Self {
-            model: model.to_owned(),
+            model: task.model.to_owned(),
+            results: task.results.clone(),
+            preceding: None,
+            requested: HashSet::new(),
             provider: opened["modelProvider"].as_str().map(str::to_owned),
             rerouted_to: None,
             streamed: HashSet::new(),
+        }
+    }
+
+    /// Codex runs a call as soon as it has arrived, while the response that
+    /// made it can still be making others. What one of those gave is in the
+    /// input of the next response, which waits for every call of this one.
+    fn preceding(&mut self) -> usize {
+        *self
+            .preceding
+            .get_or_insert_with(|| self.results.handed_over())
+    }
+
+    // The raw call and the request to run it can both arrive. Count only
+    // the first, on this turn's own thread, never a delayed completion.
+    fn requested(&mut self, id: Option<&str>, tell: &mut dyn FnMut(Heard)) {
+        if let Some(id) = id.filter(|id| !id.is_empty())
+            && self.requested.insert(id.to_owned())
+        {
+            let preceding = self.preceding();
+            self.results.read_through(preceding);
+            tell(Heard::Called);
         }
     }
 
@@ -1125,11 +1169,21 @@ impl Said {
                     self.rerouted_to = Some(to.to_owned());
                 }
             }
+            "rawResponseItem/completed"
+                if matches!(
+                    params["item"]["type"].as_str(),
+                    Some("function_call" | "custom_tool_call")
+                ) =>
+            {
+                self.requested(params["item"]["call_id"].as_str(), tell);
+            }
             "item/agentMessage/delta" => {
                 if let Some(delta) = delta() {
                     self.served(tell);
                     let message = params["itemId"].as_str().unwrap_or_default().to_owned();
                     self.streamed.insert(message.clone());
+                    let preceding = self.preceding();
+                    self.results.spoken_after(preceding);
                     tell(Heard::Text {
                         message,
                         text: delta.to_owned(),
@@ -1139,6 +1193,7 @@ impl Said {
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 if let Some(delta) = delta() {
                     self.served(tell);
+                    self.preceding();
                     tell(Heard::Reasoning(delta.to_owned()));
                 }
             }
@@ -1150,6 +1205,8 @@ impl Said {
                     && let Some(text) = item["text"].as_str()
                 {
                     self.served(tell);
+                    let preceding = self.preceding();
+                    self.results.spoken_after(preceding);
                     tell(Heard::Text {
                         message: id.to_owned(),
                         text: text.to_owned(),
@@ -1172,12 +1229,12 @@ impl Said {
                 }
                 return Some(Ok(()));
             }
+            "rawResponse/completed" => self.preceding = None,
             // Taken in with the rest of Codex's work, and its model calls.
             "thread/tokenUsage/updated"
             | "item/started"
             | "item/updated"
             | "item/fileChange/patchUpdated"
-            | "rawResponse/completed"
             | "rawResponseItem/completed" => {}
             _ => tracing::debug!(%method, "ignoring a Codex notification"),
         }

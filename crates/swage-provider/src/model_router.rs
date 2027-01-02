@@ -310,6 +310,8 @@ mod tests {
                 provider: "fixture".into(),
                 provider_id: None,
                 contributed_output: false,
+                contributed_reply: false,
+                reply_undecided: false,
                 model_id: self.model.into(),
                 route_id: "direct".into(),
                 destination: None,

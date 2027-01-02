@@ -1,6 +1,7 @@
 import type { BoardDelivery } from "./protocol/BoardDelivery";
 import type { BoardMember } from "./protocol/BoardMember";
 import type { BoardPost } from "./protocol/BoardPost";
+import type { TurnState } from "./protocol/TurnState";
 import type { WorkflowBoard } from "./protocol/WorkflowBoard";
 
 export interface Discussion {
@@ -63,7 +64,7 @@ export function readBoard(board: WorkflowBoard) {
   const names = new Map(
     members.map((member) => [member.id, member.id === person ? "You" : member.address]),
   );
-  const cannotPost = new Set(members.flatMap((member) => (member.cannot_post ? [member.id] : [])));
+  const byId = new Map(members.map(member => [member.id, member]));
   const workers = members.filter((member) => member.role.kind === "worker");
   const discussions = new Map<string, Discussion>();
   const posts = new Map<string, BoardPost>();
@@ -143,7 +144,11 @@ export function readBoard(board: WorkflowBoard) {
     ),
     asked: asked.reverse(),
     name: (id: string) => names.get(id) ?? "Unknown member",
-    cannotPost: (id: string) => cannotPost.has(id),
+    status: (record: BoardDelivery) =>
+      deliveryStatus(record, byId.get(record.member_id), board.ended),
+    cannotPost: (id: string) => !!byId.get(id)?.cannot_post,
+    /** What a turn they have under way does with a post; nothing if they have none. */
+    atWork: (id: string) => byId.get(id)?.at_work ?? undefined,
     reasonForPerson(post: BoardPost) {
       const own = deliveries.get(post.id)?.find((item) => item.member_id === person);
       if (!own || own.reason === "following") return "";
@@ -161,23 +166,51 @@ export function reasonLabel(post: BoardPost, { reason }: BoardDelivery) {
   return reason === "mention" && !post.post.answers ? " · Mentioned" : "";
 }
 
+const turnProgress: Record<TurnState, { text: string; warning?: boolean }> = {
+  pending: { text: "Waiting to start" },
+  processing: { text: "Still working" },
+  awaiting_approval: { text: "Waiting for approval" },
+  delegating: { text: "Waiting for a helper" },
+  completed: { text: "Turn finished" },
+  refused: { text: "The model refused the request", warning: true },
+  incomplete: { text: "The reply was cut short", warning: true },
+  cancelled: { text: "The turn was stopped", warning: true },
+  interrupted: { text: "The turn was interrupted", warning: true },
+  failed: { text: "The turn failed", warning: true },
+};
+
 export function didNotArrive({ delivery }: BoardDelivery) {
-  return delivery.kind === "missed" || (delivery.kind === "sent" && !!delivery.turn_failed);
+  return delivery.kind === "missed" || delivery.kind === "unconfirmed"
+    || (delivery.kind === "sent" && turnProgress[delivery.turn_state].warning === true);
 }
 
-function arrivalStatus({ delivery }: BoardDelivery) {
+function arrivalStatus({ delivery }: BoardDelivery, atWork: BoardMember["at_work"]) {
   switch (delivery.kind) {
-    case "waiting": return "Waiting for the next turn";
+    case "waiting": {
+      const until = atWork === "takes_posts" ? "Waiting for their next step"
+        : atWork === "takes_none" ? "They’re busy, so this waits for the next turn"
+        : "Waiting for the next turn";
+      return delivery.may_have_arrived ? `${until} · They may already have it` : until;
+    }
     case "inbox": return "In your inbox";
-    case "sent":
-      if (delivery.turn_failed) return "Sent in a turn that didn’t finish";
-      return delivery.notice_only ? "Notice sent in a turn" : "Full post sent in a turn";
-    case "missed": return `Not delivered — ${delivery.reason}`;
+    case "unconfirmed":
+      return `Passed to ${delivery.via}. Delivery to the model wasn’t confirmed · ${turnProgress[delivery.turn_state].text}`;
+    case "sent": {
+      const what = delivery.notice_only ? "Partly sent" : "Full post sent";
+      const sent = delivery.joined ? `${what} while they worked` : `${what} in a turn`;
+      return `${sent} · ${turnProgress[delivery.turn_state].text}`;
+    }
+    case "missed":
+      return `${delivery.may_have_arrived ? "May not have been delivered" : "Not delivered"} — ${delivery.reason}`;
   }
 }
 
-export function deliveryStatus(record: BoardDelivery, cannotPost = false) {
-  if (record.reason !== "question") return arrivalStatus(record);
-  if (record.answer_post_id) return "Answered";
-  return `${arrivalStatus(record)} · ${cannotPost ? "Can’t answer, with no way to post here" : "No answer yet"}`;
+function deliveryStatus(record: BoardDelivery, member: BoardMember | undefined, ended: boolean) {
+  const status = arrivalStatus(record, member?.at_work);
+  if (record.reason !== "question") return status;
+  if (record.answer_post_id) return `Answered · ${status}`;
+  if (ended) return `${status} · Run ended without an answer`;
+  if (member?.available === false) return `${status} · Worker closed without answering`;
+  if (member?.cannot_post) return `${status} · Can’t answer, with no way to post here`;
+  return `${status} · No answer yet`;
 }

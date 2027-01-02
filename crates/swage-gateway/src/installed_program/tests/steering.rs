@@ -390,3 +390,58 @@ async fn antigravity_waits_for_the_persons_decision_before_forwarding_a_correcti
     let ran = session.run(opening(), "Look", [exchange]).await;
     assert_eq!(ran.reply(), "AB");
 }
+
+/// A correction taken from the queue as the program ends a round, and so
+/// never written to it, goes into the round that follows and only that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_picked_up_as_a_round_ends_is_sent_in_the_next() {
+    let (mut session, mut inbox) = conversation(Program::ClaudeCode).await;
+    let (late, picked_up) = board::PickedUpLate::of(session.inputs.take().unwrap());
+    session.inputs = Some(late);
+    // A reply of the wrong shape is what has the turn go on to another round.
+    let shape = json!({
+        "type": "object", "properties": { "answer": { "type": "string" } },
+        "required": ["answer"], "additionalProperties": false,
+    });
+    session.schema = Some((shape, 1));
+    let ran = session
+        .run(
+            opening(),
+            "Look",
+            [
+                part(move |mut stage| async move {
+                    let first = start_claude(&mut stage).await;
+                    stage.say(requesting(&[&first])).await;
+                    inbox.send(&["Use wide gutters."]).await;
+                    picked_up.notified().await;
+                    claude_says(&mut stage, "first", "Narrow gutters.").await;
+                    stage.say(claude_done()).await;
+                    assert!(stage.hear().await.is_none());
+                }),
+                part(move |mut stage| async move {
+                    let first = stage.hear().await.unwrap();
+                    let mut init = claude_opens("one");
+                    init["claude_code_version"] = json!("2.1.358");
+                    stage.say(init).await;
+                    stage.say(requesting(&[&first["uuid"]])).await;
+                    let change = stage.hear().await.expect("the correction is sent");
+                    assert_eq!(change["message"]["content"][0]["text"], "Use wide gutters.");
+                    stage
+                        .say(requesting(&[&first["uuid"], &change["uuid"]]))
+                        .await;
+                    claude_says(&mut stage, "second", r#"{"answer":"wide"}"#).await;
+                    stage.say(claude_done()).await;
+                    assert!(stage.hear().await.is_none());
+                }),
+            ],
+        )
+        .await;
+    assert_eq!(ran.reply(), r#"{"answer":"wide"}"#);
+    let receipts = session
+        .storage
+        .steering_receipts(&[ran.turn_id])
+        .await
+        .unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].offer.round, 2);
+}

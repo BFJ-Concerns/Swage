@@ -966,7 +966,9 @@
           {@const drawn = recorded[row]?.drawn ?? recordedDrawing(message)}
           {@const opened = openableByRun(drawn)}
           {#each drawn as part, index (index)}
-            {#if part.type === "tool_calls"}
+            {#if part.type === "board_post"}
+              {@render boardPost(part)}
+            {:else if part.type === "tool_calls"}
               <ToolCallGroup entries={part.entries} turnId={message.turn_id ?? undefined} foldKey={recorded[row]?.keys[index]} awaitsRecord={message.id === undefined} />
               {@render openable(opened.get(index))}
             {:else}
@@ -1004,7 +1006,9 @@
         {/if}
         {#if isPersonsMessage(message)}
           {#each recorded[row]?.drawn ?? [] as part, index (index)}
-            {#if part.type === "tool_calls"}
+            {#if part.type === "board_post"}
+              {@render boardPost(part)}
+            {:else if part.type === "tool_calls"}
               <div class="route unanswered">
                 <ToolCallGroup entries={part.entries} turnId={message.turn_id ?? undefined} foldKey={recorded[row]?.keys[index]} />
                 {@render openable(openableResults(callsOf(part.entries)))}
@@ -1099,7 +1103,9 @@
         </header>
         <div class="body route">
         {#each liveDrawing as part, index (index)}
-          {#if part.type === "tool_calls"}
+          {#if part.type === "board_post"}
+            {@render boardPost(part)}
+          {:else if part.type === "tool_calls"}
             <ToolCallGroup entries={part.entries} turnId={stream?.turnId ?? undefined} foldKey={liveKeys[index]} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
             {@render openable(opened.get(index))}
           {:else if part.text || !preparing}
@@ -1306,7 +1312,23 @@
 
 <div class="turn-context-inspector-outlet" bind:this={inspectorTarget}></div>
 
+{#snippet boardPost(post: Extract<DrawnPart, { type: "board_post" }>)}
+  <aside class="board-post">
+    <strong>{post.private ? "Private message" : "Board post"} from {post.author}</strong>
+    {#if post.unconfirmed}<p>Delivery to the model wasn’t confirmed.</p>{/if}
+    {#if post.changed}<p>A plugin changed this before it was sent, so it isn’t quite what they wrote.</p>{/if}
+    {#if post.partial}<p>{post.text ? "Only the beginning was sent." : "Only a notice was sent."}</p>{/if}
+    {#if post.text}<div class="plain-body">{post.text}</div>{/if}
+  </aside>
+{/snippet}
+
 <style>
+  .board-post {
+    border-inline-start: 2px solid currentColor;
+    padding-inline-start: 1em;
+    overflow-wrap: anywhere;
+  }
+
   /* The thread scrolls inside the page; the column in it holds a reading
      measure and is centred, so the margin labels sit beside it. */
   .message-display {

@@ -161,6 +161,7 @@ fn parts_in_no_recorded_order(
 struct PlacedCall {
     id: Uuid,
     round: i32,
+    position: i32,
     view: ToolCallView,
 }
 
@@ -377,7 +378,10 @@ fn place_tool_calls(
     // hangs a sub-call on the nearest earlier call of its parent's id finds
     // the call that made it, whatever ids repeat and whatever round the
     // nested call was recorded under.
-    let rounds: Vec<i32> = records.iter().map(|call| call.provider_round).collect();
+    let places: Vec<_> = records
+        .iter()
+        .map(|call| (call.provider_round, call.position))
+        .collect();
     let mut records: Vec<Option<_>> = records.into_iter().map(Some).collect();
     for root in (0..records.len()).filter(|index| roots[*index] == *index) {
         let owner = placed[root];
@@ -390,7 +394,8 @@ fn place_tool_calls(
                     .or_default()
                     .push(PlacedCall {
                         id: call.id,
-                        round: rounds[root],
+                        round: places[root].0,
+                        position: places[root].1,
                         view: tool_call_record_to_view(call),
                     });
             }
@@ -404,7 +409,8 @@ fn place_tool_calls(
                 .or_default()
                 .push(PlacedCall {
                     id: call.id,
-                    round: rounds[index],
+                    round: places[index].0,
+                    position: places[index].1,
                     view: tool_call_record_to_view(call),
                 });
         }
@@ -430,6 +436,7 @@ struct TurnAccounts {
     last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
     steering_sent_to: HashMap<Uuid, String>,
+    posts: HashMap<Uuid, Vec<(steering::Place, MessagePart)>>,
     /// Each turn's last message: it carries the failure explanation and,
     /// for a turn that ended without a reply, the tool calls an assistant
     /// message would otherwise carry — so the account is not lost with the
@@ -491,6 +498,22 @@ impl TurnAccounts {
         }
         let turns: Vec<_> = turns.into_iter().collect();
         let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
+        // A fallback reuses the original input. Its turn can be represented
+        // by the reply alone, with no workflow message of its own.
+        let represented: Vec<_> = accounts.last_message.keys().copied().collect();
+        for post in crate::workflow::joined_posts(storage, &represented).await? {
+            let turn = post.receipt.offer.turn_id;
+            let (place, _) = steering::place_of(post.receipt);
+            let owner = accounts
+                .last_reply
+                .get(&turn)
+                .unwrap_or(&accounts.last_message[&turn]);
+            accounts
+                .posts
+                .entry(*owner)
+                .or_default()
+                .push((place, post.transcript));
+        }
         let mut loaded = storage.loaded_skills(&ids).await?;
         for turn in turns {
             tokio::task::consume_budget().await;
@@ -605,7 +628,7 @@ impl TurnAccounts {
         } else {
             ""
         };
-        let turn_output = match rounds {
+        let mut turn_output = match rounds {
             Some(rounds) => parts_in_recorded_order(reply, calls, rounds)
                 .unwrap_or_else(|| parts_with_the_text_last(reply, calls, rounds)),
             None => parts_in_no_recorded_order(
@@ -614,6 +637,26 @@ impl TurnAccounts {
                 calls.iter().map(|call| call.view.clone()).collect(),
             ),
         };
+        if let Some(posts) = self.posts.get(&message.id) {
+            // Each root and its nested calls are indivisible. A program may
+            // have taken several inputs between two calls of the same round.
+            let after_calls: Vec<_> = turn_output
+                .iter()
+                .enumerate()
+                .filter_map(|(index, part)| {
+                    matches!(part, MessagePart::ToolCall { .. }).then_some(index + 1)
+                })
+                .collect();
+            for (place, post) in posts.iter().rev() {
+                let index = calls
+                    .iter()
+                    .zip(&after_calls)
+                    .rev()
+                    .find(|(call, _)| place.follows(call.round, Some(call.position)))
+                    .map_or(0, |(_, index)| *index);
+                turn_output.insert(index, post.clone());
+            }
+        }
         let prompt = (!answers && !message.content.is_empty()).then(|| MessagePart::Text {
             text: message.content.clone(),
         });
@@ -1735,7 +1778,9 @@ mod message_part_tests {
         parts
             .iter()
             .map(|part| match part {
-                MessagePart::Text { text } | MessagePart::Reasoning { text } => text.as_str(),
+                MessagePart::Text { text }
+                | MessagePart::BoardPost { text, .. }
+                | MessagePart::Reasoning { text } => text.as_str(),
                 MessagePart::SkillsLoaded { .. } => "skills",
                 MessagePart::ToolCall { call } => call.call_id.as_str(),
             })
@@ -1764,6 +1809,7 @@ mod message_part_tests {
         PlacedCall {
             id: Uuid::new_v4(),
             round,
+            position: 0,
             view: call(call_id),
         }
     }
@@ -2554,7 +2600,9 @@ mod branch_tests {
             .parts
             .iter()
             .map(|part| match part {
-                MessagePart::Text { text } | MessagePart::Reasoning { text } => text.clone(),
+                MessagePart::Text { text }
+                | MessagePart::BoardPost { text, .. }
+                | MessagePart::Reasoning { text } => text.clone(),
                 MessagePart::SkillsLoaded { names } => names.join(", "),
                 MessagePart::ToolCall { call } => call.call_id.clone(),
             })

@@ -9,12 +9,13 @@
 //! is given.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesOrdered};
 use serde_json::{Value, json};
+use swage_agent::request_input::RequestInputs;
 use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
 use swage_core::{ToolCall, ToolError};
 use swage_protocol::client::question::LocationAccess;
@@ -44,13 +45,24 @@ pub(super) enum Asked {
     /// A call of one of the session's tools.
     Call {
         call: ToolCall,
-        answer: oneshot::Sender<HostedToolResult>,
+        by: Caller,
+        answer: oneshot::Sender<Finished>,
     },
     /// Leave for something the program would carry out itself.
     Action {
         action: OwnAction,
         answer: oneshot::Sender<Answer>,
     },
+}
+
+/// Whose model made a call, and so which one is handed its result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Caller {
+    /// The turn's own, which answers for it.
+    Turn,
+    /// An agent the program started to help with the turn. What it is handed
+    /// the turn's own model has not seen.
+    Helper,
 }
 
 /// Whether an action goes ahead, once the answer is on the record.
@@ -173,42 +185,133 @@ pub(super) enum OwnSandbox {
 }
 
 /// What the turn has taken up of a program's requests.
-#[derive(Default)]
 pub(super) struct TakenUp {
     /// Whether it took up any: a call, or an action the program may have
     /// gone ahead with.
     pub(super) any: AtomicBool,
-    /// How many were calls of the session's tools.
+    /// Whether the turn's own model called one of the session's tools. It
+    /// has then answered what it was sent, whatever becomes of the call.
+    pub(super) called: AtomicBool,
+    /// How many of the session's tools ran for it.
     pub(super) calls: AtomicU32,
-    /// Tool results that were delivered back to the running program during
-    /// this round, recorded on the attempt so the audit trail and board
-    /// delivery evidence see what reached the program's model.
-    pub(super) tool_results: std::sync::Mutex<Vec<Value>>,
+    pub(super) results: Results,
 }
 
 impl TakenUp {
-    /// Hand a finished call back, and keep what was handed once the program
-    /// has it. One that stopped waiting was given nothing.
-    fn deliver(
-        &self,
+    /// For a round of `turn`. `words_held` is whether steps have yet to
+    /// settle what its model says.
+    pub(super) fn of(turn: &HostedTurn, words_held: bool) -> Self {
+        Self {
+            any: AtomicBool::default(),
+            called: AtomicBool::default(),
+            calls: AtomicU32::default(),
+            results: Results {
+                handed: Arc::default(),
+                sources: turn.request_inputs().into(),
+                words_held,
+            },
+        }
+    }
+}
+
+/// The results a program was handed in one round, for the attempt's record.
+/// A program can be handed a result and stop before its model reads it, so
+/// each says whether the turn's own model is known to have gone on from it.
+#[derive(Clone)]
+pub(super) struct Results {
+    handed: Arc<Mutex<Vec<(Caller, Value)>>>,
+    /// Told of what the turn's own model has been handed, so that none of it
+    /// is sent to it again.
+    sources: Arc<[Arc<dyn RequestInputs>]>,
+    words_held: bool,
+}
+
+impl Results {
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<(Caller, Value)>> {
+        self.handed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn handed_over(&self) -> usize {
+        self.all().len()
+    }
+
+    /// The turn's own model has called a tool or finished, with the first
+    /// `count` results before it. A streamed response can still be making
+    /// calls as results come in, and those are not in its input.
+    pub(super) fn read_through(&self, count: usize) {
+        for (caller, result) in self.all().iter_mut().take(count) {
+            if *caller == Caller::Turn {
+                result["read"] = true.into();
+            }
+        }
+    }
+
+    pub(super) fn read(&self) {
+        self.read_through(usize::MAX);
+    }
+
+    /// The same where it has said something. Words held back for steps are
+    /// dropped if the round does not complete, and then show nothing.
+    pub(super) fn spoken_after(&self, count: usize) {
+        if !self.words_held {
+            self.read_through(count);
+        }
+    }
+
+    pub(super) fn spoken(&self) {
+        self.spoken_after(usize::MAX);
+    }
+
+    pub(super) fn recorded(&self) -> Vec<Value> {
+        self.all()
+            .iter()
+            .map(|(_, result)| result.clone())
+            .collect()
+    }
+}
+
+/// A call's result on its way to the program. It is on the record only once
+/// the program has been handed it: one it no longer waits for reaches nobody.
+pub(super) struct Finished {
+    result: HostedToolResult,
+    entry: Option<(Caller, Value, Results)>,
+}
+
+impl Finished {
+    fn new(
         call_id: String,
         tool: String,
-        answer: oneshot::Sender<HostedToolResult>,
+        by: Caller,
         result: HostedToolResult,
-    ) {
-        let delivered = (!result.is_error).then(|| {
+        results: &Results,
+    ) -> Self {
+        let entry = (!result.is_error).then(|| {
             let output = serde_json::from_str::<Value>(&result.content)
                 .unwrap_or_else(|_| Value::String(result.content.clone()));
-            json!({"call_id": call_id, "tool": tool, "output": output})
+            let mut entry =
+                json!({"call_id": call_id, "tool": tool, "output": output, "read": false});
+            if by == Caller::Helper {
+                entry["for_helper"] = true.into();
+            }
+            (by, entry, results.clone())
         });
-        if answer.send(result).is_ok()
-            && let Some(entry) = delivered
-        {
-            self.tool_results
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(entry);
+        Self { result, entry }
+    }
+
+    /// Take the result to write it to the program now.
+    pub(super) fn hand_over(self) -> HostedToolResult {
+        if let Some((by, entry, results)) = self.entry {
+            if by == Caller::Turn {
+                let tool = entry["tool"].as_str().unwrap_or_default();
+                for source in results.sources.iter() {
+                    source.handed_result(tool, &entry["output"]);
+                }
+            }
+            results.all().push((by, entry));
         }
+        self.result
     }
 }
 
@@ -227,7 +330,8 @@ pub(super) async fn serve(
     struct FinishedCall {
         call_id: String,
         tool: String,
-        answer: oneshot::Sender<HostedToolResult>,
+        by: Caller,
+        answer: oneshot::Sender<Finished>,
         result: Result<HostedToolResult, AgentError>,
     }
     let mut running = FuturesOrdered::new();
@@ -245,14 +349,20 @@ pub(super) async fn serve(
         } else {
             tokio::select! {
                 biased;
-                Some(FinishedCall { call_id, tool, answer, result }) = running.next(), if !running.is_empty() => {
+                Some(FinishedCall { call_id, tool, by, answer, result }) = running.next(), if !running.is_empty() => {
                     match result {
                         Ok(result) => {
                             if result.executed {
                                 taken_up.calls.fetch_add(1, Ordering::Relaxed);
                             }
                             if !turn.is_stopped() {
-                                taken_up.deliver(call_id, tool, answer, result);
+                                let _ = answer.send(Finished::new(
+                                    call_id,
+                                    tool,
+                                    by,
+                                    result,
+                                    &taken_up.results,
+                                ));
                             }
                         }
                         Err(error) => {
@@ -277,7 +387,14 @@ pub(super) async fn serve(
         };
         taken_up.any.store(true, Ordering::Relaxed);
         match next {
-            Asked::Call { call, mut answer } => {
+            Asked::Call {
+                call,
+                by,
+                mut answer,
+            } => {
+                if by == Caller::Turn {
+                    taken_up.called.store(true, Ordering::Relaxed);
+                }
                 running.push_back(Box::pin(async move {
                     let result = turn.call_tool(&call, round, answer.closed()).await;
                     if result.is_err() {
@@ -286,6 +403,7 @@ pub(super) async fn serve(
                     FinishedCall {
                         call_id: call.call_id,
                         tool: call.name,
+                        by,
                         answer,
                         result,
                     }

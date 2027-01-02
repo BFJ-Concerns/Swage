@@ -30,22 +30,23 @@ use tokio::sync::oneshot;
 use super::super::program::Task;
 use super::super::reach::may_write;
 use super::super::requests::{
-    ActionKind, Answer, Asked, Nameable, Named, OwnAction, OwnSandbox, Refused,
+    ActionKind, Answer, Asked, Caller, Nameable, Named, OwnAction, OwnSandbox, Refused,
 };
 use super::confinement::{Access, Confinement};
 use super::limits::{self, Limits};
 use crate::turn::{ProgramAction, Reviewed, resolved, unconfined};
 
-/// Put `request` to the turn, which is about `item` of Codex's work where
-/// that is known. Gives what sends Codex the answer once there is one;
-/// dropped before that, it takes back what was asked. A turn that is ending
-/// answers nothing, and Codex is owed nothing: a stand-in answer could start
-/// another model call.
+/// Put `request` of the model of `by` to the turn, which is about `item` of
+/// Codex's work where that is known. Gives what sends Codex the answer once
+/// there is one; dropped before that, it takes back what was asked. A turn
+/// that is ending answers nothing, and Codex is owed nothing: a stand-in
+/// answer could start another model call.
 pub(super) fn ask(
     task: &Task<'_>,
     client: &AppServerClient,
     limits: &Limits,
     request: ServerRequest,
+    by: Caller,
     item: Option<&Value>,
 ) -> BoxFuture<'static, ()> {
     let client = client.clone();
@@ -53,10 +54,12 @@ pub(super) fn ask(
         let (answer, answered) = oneshot::channel();
         let _ = task.asks.send(Asked::Call {
             call: tool_call(&request.params),
+            by,
             answer,
         });
         return Box::pin(async move {
             if let Ok(result) = answered.await {
+                let result = result.hand_over();
                 let response = ToolCallResponse {
                     success: !result.is_error,
                     content_items: vec![ContentItem::text(result.content)],

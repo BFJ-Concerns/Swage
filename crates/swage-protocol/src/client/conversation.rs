@@ -537,6 +537,22 @@ pub enum MessagePart {
     Text { text: String },
     /// Readable reasoning supplied by the provider. Never part of `content`.
     Reasoning { text: String },
+    /// A board post that reached a workflow worker during this turn.
+    BoardPost {
+        run_id: Uuid,
+        post_id: Uuid,
+        author: String,
+        text: String,
+        private: bool,
+        /// The worker was given the beginning of the post, or a notice of it.
+        partial: bool,
+        /// `text` is what the worker was given, and a step before its model
+        /// had changed it from what the author wrote.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(optional, as = "Option<_>")]
+        changed: bool,
+        unconfirmed: bool,
+    },
     /// The skills loaded into the turn's opening context.
     SkillsLoaded { names: Vec<String> },
     /// A tool call the message carries.
@@ -707,6 +723,7 @@ impl MessageView {
             MessagePart::ToolCall { call } => Some(call.as_ref()),
             MessagePart::Text { .. }
             | MessagePart::Reasoning { .. }
+            | MessagePart::BoardPost { .. }
             | MessagePart::SkillsLoaded { .. } => None,
         })
     }
@@ -929,6 +946,16 @@ mod tests {
                         "total_bytes": null
                     }
                 },
+                {
+                    "type": "board_post",
+                    "run_id": "3e42b83c-7115-47e8-9c97-c03144b78a32",
+                    "post_id": "1369a862-7da6-4275-b064-e006bf154e88",
+                    "author": "checker",
+                    "text": "The caption fits.",
+                    "private": true,
+                    "partial": false,
+                    "unconfirmed": false
+                },
                 {"type": "text", "text": "Second passage, after it."}
             ]
         });
@@ -943,6 +970,7 @@ mod tests {
                 MessagePart::Text { text } => Some(text.as_str()),
                 MessagePart::ToolCall { .. }
                 | MessagePart::Reasoning { .. }
+                | MessagePart::BoardPost { .. }
                 | MessagePart::SkillsLoaded { .. } => None,
             })
             .collect();

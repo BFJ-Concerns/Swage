@@ -176,6 +176,9 @@ pub(super) struct Task<'a> {
     /// The shape the reply is to have, which the instructions say too.
     pub(super) output_schema: Option<&'a Value>,
     pub(super) asks: mpsc::UnboundedSender<Asked>,
+    /// Mark earlier results as read at the model's reply or tool request.
+    /// By the time the turn processes events, later results may be in.
+    pub(super) results: super::requests::Results,
     pub(super) heard: mpsc::UnboundedSender<Heard>,
 }
 
@@ -225,7 +228,13 @@ pub(super) enum Heard {
     InputsAnswered {
         request_id: String,
         sequence: usize,
+        /// Whether all of it is there. One that has only begun can be cut
+        /// off with nothing said.
+        whole: bool,
     },
+    /// The turn's own model has made a call, of whichever kind, whatever
+    /// then becomes of it.
+    Called,
     /// The model that answers from here on, and who it is reached through
     /// where the program says.
     Model {

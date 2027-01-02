@@ -434,6 +434,8 @@ pub struct GatewayState {
     pub(crate) provider_standings: Arc<crate::provider_standing::ProviderStandings>,
     /// What refusals have taught of the requests each model connection takes.
     pub(crate) model_corrections: Arc<crate::model_connection::HeldCorrections>,
+    /// The workflow workers whose turns can be sent posts as they work.
+    pub(crate) workers_at_work: Arc<crate::workflow::WorkersAtWork>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -845,6 +847,7 @@ impl AppState {
             model_checks: Arc::default(),
             provider_standings,
             model_corrections: Arc::default(),
+            workers_at_work: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(

@@ -844,6 +844,10 @@
             "kind": {
               "const": "waiting",
               "type": "string"
+            },
+            "may_have_arrived": {
+              "description": "True where a turn that has since ended put the post before the\nworker's model, and nothing shows whether the model had it. The\nworker is sent it again.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -871,26 +875,58 @@
         {
           "description": "Evidence comes from the actual request, including tool results.",
           "properties": {
+            "joined": {
+              "description": "True when the post joined that turn once it was under way, and\ndid not come with the turn's task.",
+              "type": "boolean"
+            },
             "kind": {
               "const": "sent",
               "type": "string"
             },
             "notice_only": {
-              "type": "boolean"
-            },
-            "turn_failed": {
-              "description": "True when the turn that carried this post failed or was interrupted.",
+              "description": "True where the model had less than the whole post as it was\nwritten: its beginning, its size alone, or words that a step\nbefore the model had changed.",
               "type": "boolean"
             },
             "turn_id": {
               "format": "uuid",
+              "type": "string"
+            },
+            "turn_state": {
+              "$ref": "#/$defs/TurnState",
+              "description": "Kept with the receipt even after the worker conversation goes."
+            }
+          },
+          "required": [
+            "kind",
+            "turn_id",
+            "notice_only",
+            "turn_state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The program or adapter took the post but cannot show that the model\nreceived it. A manual read can still establish delivery.",
+          "properties": {
+            "kind": {
+              "const": "unconfirmed",
+              "type": "string"
+            },
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn_state": {
+              "$ref": "#/$defs/TurnState"
+            },
+            "via": {
               "type": "string"
             }
           },
           "required": [
             "kind",
             "turn_id",
-            "notice_only"
+            "via",
+            "turn_state"
           ],
           "type": "object"
         },
@@ -899,6 +935,10 @@
             "kind": {
               "const": "missed",
               "type": "string"
+            },
+            "may_have_arrived": {
+              "description": "True where a turn that has ended put the post before the worker's\nmodel, and nothing shows whether the model had it.",
+              "type": "boolean"
             },
             "reason": {
               "type": "string"
@@ -1026,6 +1066,17 @@
       "properties": {
         "address": {
           "type": "string"
+        },
+        "at_work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoardWorkerTurn"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set while a worker has a turn under way."
         },
         "available": {
           "description": "False once a worker has been closed; kept so earlier posts still name it.",
@@ -1339,6 +1390,21 @@
         "responsibility"
       ],
       "type": "object"
+    },
+    "BoardWorkerTurn": {
+      "description": "What becomes of a post that reaches a worker in the middle of a turn.",
+      "oneOf": [
+        {
+          "const": "takes_posts",
+          "description": "The turn's next model request, if it makes one, has it.",
+          "type": "string"
+        },
+        {
+          "const": "takes_none",
+          "description": "It waits for a later turn. Some installed programs take no messages\nwhile they work, and any turn is so until it first asks for some.",
+          "type": "string"
+        }
+      ]
     },
     "BrowserPageDialog": {
       "description": "A message a page is showing through the browser.",
@@ -6290,6 +6356,26 @@
         }
       ]
     },
+    "HandedOverPost": {
+      "description": "One post of a workflow's board in what a translator was handed.",
+      "properties": {
+        "post_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "shown": {
+          "description": "The words Swage's own delivery gave for the post, as the steps before\nthe model left them: part of its text, or others in their place.\nAbsent where the worker read the post with a tool.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "post_id"
+      ],
+      "type": "object"
+    },
     "HitlConfig": {
       "additionalProperties": false,
       "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
@@ -7840,6 +7926,54 @@
           "required": [
             "type",
             "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A board post that reached a workflow worker during this turn.",
+          "properties": {
+            "author": {
+              "type": "string"
+            },
+            "changed": {
+              "description": "`text` is what the worker was given, and a step before its model\nhad changed it from what the author wrote.",
+              "type": "boolean"
+            },
+            "partial": {
+              "description": "The worker was given the beginning of the post, or a notice of it.",
+              "type": "boolean"
+            },
+            "post_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "board_post",
+              "type": "string"
+            },
+            "unconfirmed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "post_id",
+            "author",
+            "text",
+            "private",
+            "partial",
+            "unconfirmed"
           ],
           "type": "object"
         },
@@ -10388,6 +10522,10 @@
           "description": "Model output escaped this attempt into the turn before it ended.",
           "type": "boolean"
         },
+        "contributed_reply": {
+          "description": "Some of that output was words of the reply, and the turn keeps them.\nWords held back for a step that never got to them are not kept. A call\nthe model made is in the turn's own record.",
+          "type": "boolean"
+        },
         "destination": {
           "anyOf": [
             {
@@ -10432,6 +10570,10 @@
             "string",
             "null"
           ]
+        },
+        "reply_undecided": {
+          "description": "The reply is whole and the steps after the model call have yet to\nsettle it. Still so where the turn ended before they had, and the turn\nthen keeps none of it.",
+          "type": "boolean"
         },
         "request": {
           "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
@@ -18817,6 +18959,13 @@
     "TranslatedRequestEnvelope": {
       "description": "The request envelope Swage records for a translated endpoint. Only the\nbody is supplied by the translator, and it stays in the endpoint's format.",
       "properties": {
+        "board_handover": {
+          "description": "Posts in the input handed to the translator. Only the outgoing\nbody can prove delivery to the model.",
+          "items": {
+            "$ref": "#/$defs/HandedOverPost"
+          },
+          "type": "array"
+        },
         "body": true,
         "model_id": {
           "type": "string"
@@ -22100,7 +22249,7 @@
       "type": "object"
     },
     "WorkflowPrivateExchange": {
-      "description": "What became, for this reader, of a worker's reply written after private\nmessages on the run's board that the reader had no part in. The reply may\nrepeat them.",
+      "description": "What became, for this reader, of a worker's reply written after private\nmessages on the run's board that the reader had no part in. The reply may\nrepeat them. Where Swage could not tell whether there were any, the reply\nis treated as though there were, and is said to be unchecked.",
       "oneOf": [
         {
           "const": "reply_may_repeat",
@@ -22110,6 +22259,16 @@
         {
           "const": "reply_withheld",
           "description": "An agent's view. `output` is null in place of what the worker replied.",
+          "type": "string"
+        },
+        {
+          "const": "reply_unchecked",
+          "description": "The person's view where Swage could not read whether there was such an\nexchange. The reply is here.",
+          "type": "string"
+        },
+        {
+          "const": "reply_withheld_unchecked",
+          "description": "An agent's view of the same. `output` is null.",
           "type": "string"
         }
       ]

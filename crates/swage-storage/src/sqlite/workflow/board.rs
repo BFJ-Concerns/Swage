@@ -19,6 +19,8 @@ use swage_protocol::client::workflow::{
 };
 use uuid::Uuid;
 
+use crate::sqlite::turn::LIVE_TURN_STATES;
+
 use super::{
     JOURNAL_COLUMNS, NEVER_GOES_ON, complete_entry, insert_run_event, journal_row, time, uuid,
 };
@@ -143,8 +145,10 @@ pub(super) fn directory(
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 },
                 available: row.get(5)?,
-                // The gateway's to say, from the settings of the moment.
+                // The gateway's to say, from the settings and turns of the
+                // moment.
                 cannot_post: false,
+                at_work: None,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -252,6 +256,18 @@ fn parse_reason(reason: &str) -> rusqlite::Result<BoardDeliveryReason> {
     }
 }
 
+const DELIVERY_COLUMNS: &str =
+    "d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
+    d.notice_only, d.missed_reason, d.answer_post_id, d.turn_state,
+    d.joined_round IS NOT NULL AND d.carried_turn_id=d.turn_id, d.unconfirmed_by";
+
+/// Whether a turn that has ended put this post before its model and left
+/// nothing to show that the model had it.
+const MAY_HAVE_ARRIVED: &str = "EXISTS(SELECT 1 FROM workflow_board_offers o
+    JOIN turns t ON t.id=o.turn_id
+    WHERE o.run_id=d.run_id AND o.post_id=d.post_id AND o.member_id=d.member_id
+      AND o.outcome<>'refused' AND t.completed_at IS NOT NULL)";
+
 fn delivery_from_row(
     run_id: Uuid,
     ended: bool,
@@ -259,30 +275,57 @@ fn delivery_from_row(
 ) -> rusqlite::Result<(BoardDelivery, Option<String>)> {
     let reason = parse_reason(&row.get::<_, String>(2)?)?;
     let task: Option<String> = row.get(3)?;
-    let closed_by: Option<String> = row.get(10)?;
-    let turn_state: Option<String> = row.get(11)?;
+    let closed_by: Option<String> = row.get(13)?;
+    let may_have_arrived = row.get(14)?;
+    let turn_state = || {
+        let state: String = row.get(10)?;
+        serde_json::from_value(serde_json::Value::String(state)).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+    };
     let delivery = match row.get::<_, String>(4)?.as_str() {
         "inbox" => BoardDeliveryState::Inbox {
             at: time(row.get(5)?)?,
         },
+        "sent" if row.get_ref(12)?.data_type() != rusqlite::types::Type::Null => {
+            BoardDeliveryState::Unconfirmed {
+                turn_id: uuid(row.get(6)?)?,
+                via: row.get(12)?,
+                turn_state: turn_state()?,
+            }
+        }
         "sent" => BoardDeliveryState::Sent {
             turn_id: uuid(row.get(6)?)?,
             notice_only: row.get(7)?,
-            turn_failed: matches!(
-                turn_state.as_deref(),
-                Some("failed" | "cancelled" | "interrupted")
-            ),
+            turn_state: turn_state()?,
+            joined: row.get(11)?,
         },
         "missed" => BoardDeliveryState::Missed {
             reason: row.get(8)?,
-        },
-        "waiting" if closed_by.as_deref() == Some("script") => BoardDeliveryState::Missed {
-            reason: "The worker closed before receiving this post.".into(),
+            may_have_arrived,
         },
         "waiting" if ended || closed_by.is_some() => BoardDeliveryState::Missed {
-            reason: "The run ended before this post reached the worker.".into(),
+            reason: if closed_by.as_deref() == Some("script") {
+                match may_have_arrived {
+                    false => "The worker closed before receiving this post.",
+                    true => "The worker closed before anything showed that it had read this post.",
+                }
+            } else {
+                match may_have_arrived {
+                    false => "The run ended before this post reached the worker.",
+                    true => {
+                        "The run ended before anything showed that the worker had read this post."
+                    }
+                }
+            }
+            .into(),
+            may_have_arrived,
         },
-        "waiting" => BoardDeliveryState::Waiting,
+        "waiting" => BoardDeliveryState::Waiting { may_have_arrived },
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     Ok((
@@ -324,12 +367,10 @@ fn read_board(
     // The same permanent closing facts also decide which sends are still
     // possible. Parking or interrupting a resumable run leaves mail waiting.
     let sql = format!(
-        "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
+        "SELECT {DELIVERY_COLUMNS}, {WORKER_CLOSED_BY}, {MAY_HAVE_ARRIVED}
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
          JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
-         LEFT JOIN turns t ON t.id=d.turn_id
          WHERE d.run_id=?1
          ORDER BY p.seq, m.address"
     );
@@ -498,11 +539,9 @@ fn receipt(
         .query_map(params![&run, &post_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let sql = format!(
-        "SELECT d.post_id, d.member_id, d.reason, d.task, d.state, d.inbox_at, d.turn_id,
-                d.notice_only, d.missed_reason, d.answer_post_id, {WORKER_CLOSED_BY}, t.state
+        "SELECT {DELIVERY_COLUMNS}, {WORKER_CLOSED_BY}, {MAY_HAVE_ARRIVED}
          FROM workflow_board_deliveries d
          JOIN workflow_board_members m ON m.run_id=d.run_id AND m.id=d.member_id
-         LEFT JOIN turns t ON t.id=d.turn_id
          WHERE d.run_id=?1 AND d.post_id=?2
          ORDER BY m.address"
     );
@@ -1097,6 +1136,17 @@ pub(super) fn worker(
     .optional()
 }
 
+/// The workers of a run that have a turn under way.
+pub(super) fn workers_in_turn(conn: &Connection, run_id: Uuid) -> rusqlite::Result<HashSet<Uuid>> {
+    conn.prepare_cached(&format!(
+        "SELECT m.worker_id {WORKER_CALL} AND m.run_id=?1
+         AND EXISTS(SELECT 1 FROM turns t JOIN threads h ON h.id=t.thread_id
+             WHERE h.session_id=s.id AND t.state IN {LIVE_TURN_STATES})"
+    ))?
+    .query_map([run_id.to_string()], |row| uuid(row.get(0)?))?
+    .collect()
+}
+
 /// Judge by when a message was sent, not by its receipt: a receipt can come
 /// late or never, and the message may have been read all the same. An agent is
 /// a correspondent only while the run can go on: a run that was interrupted
@@ -1137,7 +1187,7 @@ pub(super) fn worker_settings(
     run_id: Uuid,
 ) -> rusqlite::Result<Vec<BoardWorkerSettings>> {
     conn.prepare_cached(&format!(
-        "SELECT m.worker_id, json_extract(o.result_json,'$.creation'),
+        "SELECT m.worker_id, json_extract(o.result_json,'$.creation'),json_extract(o.request_json,'$.model_choice'),
                 (SELECT json_extract(j.result_json,'$.session_id') FROM workflow_journal j
                  WHERE j.run_id=m.run_id AND j.kind='agent_call' AND j.status='completed'
                    AND json_extract(j.request_json,'$.worker')=m.worker_id
@@ -1156,14 +1206,48 @@ pub(super) fn worker_settings(
                     Box::new(error),
                 )
             })?,
-            session_id: row.get::<_, Option<String>>(2)?.map(uuid).transpose()?,
+            model_choice: row.get(2)?,
+            session_id: row.get::<_, Option<String>>(3)?.map(uuid).transpose()?,
         })
     })?
     .collect()
 }
 
+pub(in crate::sqlite) mod arrival;
 mod evidence;
+pub(super) use arrival::mail;
 pub(in crate::sqlite) use evidence::record_deliveries;
+
+/// What Swage itself has put before a member so far.
+pub(super) fn carried(
+    conn: &Connection,
+    run_id: Uuid,
+    member_id: Uuid,
+) -> rusqlite::Result<HashMap<Uuid, crate::BoardCarried>> {
+    conn.prepare_cached(
+        "SELECT d.post_id,d.carried_turn_id,swage_mask(d.carried_body),d.carried_whole,
+                d.joined_round IS NOT NULL,d.carried_unconfirmed,
+                NOT d.carried_whole AND swage_mask(d.carried_body)
+                    <> substr(swage_mask(p.body),1,length(swage_mask(d.carried_body)))
+         FROM workflow_board_deliveries d
+         JOIN workflow_board_posts p ON p.run_id=d.run_id AND p.id=d.post_id
+         WHERE d.run_id=?1 AND d.member_id=?2 AND d.carried_turn_id IS NOT NULL",
+    )?
+    .query_map(params![run_id.to_string(), member_id.to_string()], |row| {
+        Ok((
+            uuid(row.get(0)?)?,
+            crate::BoardCarried {
+                turn_id: uuid(row.get(1)?)?,
+                shown_body: row.get(2)?,
+                whole: row.get(3)?,
+                joined: row.get(4)?,
+                unconfirmed: row.get(5)?,
+                changed: row.get(6)?,
+            },
+        ))
+    })?
+    .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1241,6 +1325,7 @@ mod tests {
                             role: BoardRole::Operator,
                             available: true,
                             cannot_post: false,
+                            at_work: None,
                         },
                         BoardMember {
                             id: writer_id,
@@ -1249,6 +1334,7 @@ mod tests {
                             role: BoardRole::Worker { worker_id: w1 },
                             available: true,
                             cannot_post: false,
+                            at_work: None,
                         },
                         BoardMember {
                             id: dev_id,
@@ -1257,6 +1343,7 @@ mod tests {
                             role: BoardRole::Worker { worker_id: w2 },
                             available: true,
                             cannot_post: false,
+                            at_work: None,
                         },
                     ],
                 },

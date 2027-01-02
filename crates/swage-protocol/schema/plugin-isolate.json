@@ -1693,6 +1693,10 @@
           "description": "Model output escaped this attempt into the turn before it ended.",
           "type": "boolean"
         },
+        "contributed_reply": {
+          "description": "Some of that output was words of the reply, and the turn keeps them.\nWords held back for a step that never got to them are not kept. A call\nthe model made is in the turn's own record.",
+          "type": "boolean"
+        },
         "destination": {
           "anyOf": [
             {
@@ -1737,6 +1741,10 @@
             "string",
             "null"
           ]
+        },
+        "reply_undecided": {
+          "description": "The reply is whole and the steps after the model call have yet to\nsettle it. Still so where the turn ended before they had, and the turn\nthen keeps none of it.",
+          "type": "boolean"
         },
         "request": {
           "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."

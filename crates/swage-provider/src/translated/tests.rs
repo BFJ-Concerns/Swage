@@ -707,3 +707,50 @@ async fn an_ordinary_call_error_names_the_address_with_its_key_masked() {
     }
     server.join().unwrap();
 }
+
+#[tokio::test]
+async fn an_opaque_adapter_reports_the_post_it_took_separately_from_the_body_it_sent() {
+    use swage_core::board_post::{heading, marked_body};
+    let (base_url, server) = serve_once("200 OK", tool_reply());
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+    let post = uuid::Uuid::new_v4();
+    let quoted = uuid::Uuid::new_v4();
+    let read = uuid::Uuid::new_v4();
+    let body = format!("Private note\n{}", heading(quoted, 2));
+    let mut input = request();
+    input.messages.push(
+        ChatMessage::new(
+            Role::User,
+            format!("{}\n{}", heading(post, 3), marked_body(post, &body)),
+        )
+        .with_delivered(true),
+    );
+    input.messages.push(ChatMessage::tool_result(
+        "read",
+        json!({
+            "run_id":uuid::Uuid::new_v4(),
+            "posts":[{"post_id":read, "body":"Private note read manually"}],
+            "asked":[{"post_id":quoted,"begins":"Private note"}]
+        })
+        .to_string(),
+    ));
+    let chunks: Vec<_> = provider.stream(input).collect().await;
+    let (_, sent) = server.join().unwrap();
+    let request = chunks
+        .iter()
+        .find_map(|chunk| match chunk {
+            StreamChunk::ProviderRequestSent { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("a request went out");
+    assert_eq!(
+        request["board_handover"],
+        json!([{"post_id": post, "shown": body}, {"post_id": read}])
+    );
+    assert_eq!(request["body"], sent);
+    // Only what the worker was handed is kept, and not what it read.
+    assert!(!request.to_string().contains("read manually"));
+}

@@ -148,6 +148,10 @@ pub(crate) fn mask_message(message: &mut MessageView, secrets: &[String]) {
             MessagePart::Reasoning { text } => {
                 mask_record_text(text, secrets);
             }
+            MessagePart::BoardPost { author, text, .. } => {
+                mask_record_text(author, secrets);
+                mask_record_text(text, secrets);
+            }
             MessagePart::SkillsLoaded { names, .. } => {
                 for name in names {
                     mask_record_text(name, secrets);

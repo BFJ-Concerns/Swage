@@ -114,6 +114,10 @@ impl Conversation {
         self.pinned.insert(id);
     }
 
+    pub fn is_pinned(&self, id: Uuid) -> bool {
+        self.pinned.contains(&id)
+    }
+
     /// Restore before asking sources what has arrived or running plugins.
     /// Use durable record identities, since edits, retries, and tool replay
     /// can all change the number and positions of messages.
@@ -433,6 +437,15 @@ impl Conversation {
                 pinned.insert(row.id);
             }
             stored.insert(row.id);
+        }
+        // A post that joined an earlier turn has no row of its own, and is
+        // rebuilt from its receipt under the same id each time.
+        let turns = agent
+            .storage
+            .list_turn_ids_in_written_order(execution.thread_id)
+            .await?;
+        for receipt in agent.storage.steering_receipts(&turns).await? {
+            stored.insert(receipt.offer.origin.message_id());
         }
         let groups = rounds(messages).collect::<Vec<_>>();
         let latest = groups

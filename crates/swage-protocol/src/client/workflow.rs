@@ -445,7 +445,8 @@ pub struct WorkflowWorkerPartition {
 
 /// What became, for this reader, of a worker's reply written after private
 /// messages on the run's board that the reader had no part in. The reply may
-/// repeat them.
+/// repeat them. Where Swage could not tell whether there were any, the reply
+/// is treated as though there were, and is said to be unchecked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowPrivateExchange {
@@ -453,6 +454,11 @@ pub enum WorkflowPrivateExchange {
     ReplyMayRepeat,
     /// An agent's view. `output` is null in place of what the worker replied.
     ReplyWithheld,
+    /// The person's view where Swage could not read whether there was such an
+    /// exchange. The reply is here.
+    ReplyUnchecked,
+    /// An agent's view of the same. `output` is null.
+    ReplyWithheldUnchecked,
 }
 
 /// A completed worker's output recovered from a run that never returned.
